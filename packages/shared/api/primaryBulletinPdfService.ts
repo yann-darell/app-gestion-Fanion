@@ -138,7 +138,7 @@ export const OFFICIAL_PRIMARY_COMPETENCES: CompetenceConfig[] = [
   },
   {
     code: "COMPÉTENCES 6A2",
-    name: "LEADERSHIP & BON CARACTÈRE",
+    name: "VALEURS SOCIALES",
     order: 11,
     criteria: [
       { label: "1 : Orale", order: 1, defaultMax: 6 },
@@ -976,7 +976,7 @@ export async function createPrimaryBulletinPdfBuffer(
   // 4. SIGNATURES : LE PARENT, L'ENSEIGNANT, LA DIRECTRICE
   // ============================================================
   const sigY = yRang - 18;
-  const frMonths = ["janvier","février","mars","avril","mai","juin","juillet","août","septembre","octobre","novembre","décembre"];
+  const frMonths = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
   const now = new Date();
   const dateStr = `${schoolCity}, le ${now.getDate()} ${frMonths[now.getMonth()]} ${now.getFullYear()}`;
 
