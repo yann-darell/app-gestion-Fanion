@@ -16,6 +16,7 @@ import { TeacherGradesPage } from "./pages/teacher/TeacherGradesPage";
 import { TeacherEvolutionPage } from "./pages/teacher/TeacherEvolutionPage";
 import { BulletinsPdfPage } from "./pages/reports/BulletinsPdfPage";
 import { ClassReportPage } from "./pages/reports/ClassReportPage";
+import { GlobalStatsPage } from "./pages/reports/GlobalStatsPage";
 import { FeeSchedulePage } from "./pages/finance/FeeSchedulePage";
 import { PaymentEntryPage } from "./pages/finance/PaymentEntryPage";
 import { ClassFinancialReportPage } from "./pages/finance/ClassFinancialReportPage";
@@ -515,6 +516,7 @@ export default function App() {
             <Route path="assignments/overview" element={<TeacherOverviewPage userRole={profile?.role} />} />
             
             <Route path="reports/class" element={<ClassReportPage userRole={profile?.role} />} />
+            <Route path="reports/global-stats" element={<GlobalStatsPage userRole={profile?.role} />} />
             <Route path="bulletins" element={<BulletinsPdfPage userRole={profile?.role} />} />
             
             <Route path="finance/fee-schedule" element={<FeeSchedulePage userRole={profile?.role} />} />

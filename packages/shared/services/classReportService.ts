@@ -53,6 +53,8 @@ export interface ClassReportData {
   rows: StudentReportRow[];
   stats: {
     totalStudents: number;
+    totalBoys: number;
+    totalGirls: number;
     rankedStudentsCount: number;
     classAverage: number | null;
     classAverageDisplay: string;
@@ -329,6 +331,8 @@ export async function generateClassReport(
     rows: finalRows,
     stats: {
       totalStudents: students.length,
+      totalBoys: students.filter((s) => s.gender === "M").length,
+      totalGirls: students.filter((s) => s.gender === "F").length,
       rankedStudentsCount: totalRanked,
       classAverage,
       classAverageDisplay: classAverage !== null ? classAverage.toFixed(2) : "NC",
@@ -573,6 +577,8 @@ async function generatePrimaryClassReportInternal(
     rows: finalRows,
     stats: {
       totalStudents: students.length,
+      totalBoys: students.filter((s) => s.gender === "M").length,
+      totalGirls: students.filter((s) => s.gender === "F").length,
       rankedStudentsCount: totalRanked,
       classAverage,
       classAverageDisplay: classAverage !== null ? classAverage.toFixed(2) : "NC",
@@ -812,6 +818,8 @@ async function generateAnnualClassReportInternal(
     rows: finalRows,
     stats: {
       totalStudents: students.length,
+      totalBoys: students.filter((s) => s.gender === "M").length,
+      totalGirls: students.filter((s) => s.gender === "F").length,
       rankedStudentsCount: totalRanked,
       classAverage,
       classAverageDisplay: classAverage !== null ? classAverage.toFixed(2) : "NC",

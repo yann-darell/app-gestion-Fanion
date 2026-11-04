@@ -14,14 +14,13 @@ import {
   ClassReportData,
 } from "@fanion/shared";
 import {
-  BarChart,
-  Bar,
+  AreaChart,
+  Area,
   XAxis,
   YAxis,
   CartesianGrid,
   Tooltip,
   ResponsiveContainer,
-  Cell,
   LabelList,
 } from "recharts";
 
@@ -559,11 +558,24 @@ export const ClassReportPage: React.FC<ClassReportPageProps> = ({ userRole }) =>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="p-3 bg-white border border-line rounded shadow-sm">
               <span className="text-[11px] font-semibold text-slate uppercase block mb-1">
-                Effectif Noté
+                Effectif Classe
               </span>
-              <span className="text-lg font-bold font-mono text-ink">
-                {reportData.stats.rankedStudentsCount} / {reportData.stats.totalStudents}
-              </span>
+              <div className="flex items-baseline gap-2">
+                <span className="text-lg font-bold font-mono text-ink">
+                  {reportData.stats.totalStudents}
+                </span>
+                <span className="text-[11px] text-slate font-medium">
+                  ({reportData.stats.rankedStudentsCount} noté{reportData.stats.rankedStudentsCount > 1 ? "s" : ""})
+                </span>
+              </div>
+              <div className="text-[11px] text-slate mt-1.5 pt-1.5 border-t border-line/60 flex items-center justify-between font-medium">
+                <span className="text-pink-700 font-semibold">
+                  Filles : <strong className="font-bold text-ink">{reportData.stats.totalGirls ?? 0}</strong>
+                </span>
+                <span className="text-blue-700 font-semibold">
+                  Garçons : <strong className="font-bold text-ink">{reportData.stats.totalBoys ?? 0}</strong>
+                </span>
+              </div>
             </div>
 
             <div className="p-3 bg-white border border-line rounded shadow-sm">
@@ -598,21 +610,33 @@ export const ClassReportPage: React.FC<ClassReportPageProps> = ({ userRole }) =>
             </div>
           </div>
 
-          {/* Graphique Distribution — Barres (distribution par tranche) */}
+          {/* Graphique Distribution — Courbe à pics (distribution par tranche) */}
           <div ref={chartContainerRef} className="bg-white border border-line rounded p-4 shadow-sm">
-            <h3 className="text-sm font-semibold text-ink font-display mb-3">Distribution des Moyennes par Tranche</h3>
-            <div className="h-52 w-full">
+            <div className="flex items-center justify-between mb-3">
+              <h3 className="text-sm font-semibold text-ink font-display">
+                Distribution des Moyennes par Tranche (Courbe à pics)
+              </h3>
+              <span className="text-xs text-slate font-medium">
+                Pics d'effectifs par intervalle de notes
+              </span>
+            </div>
+            <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart
+                <AreaChart
                   data={reportData.distribution}
-                  margin={{ top: 10, right: 30, left: 0, bottom: 5 }}
-                  barCategoryGap="30%"
+                  margin={{ top: 20, right: 30, left: 10, bottom: 5 }}
                 >
+                  <defs>
+                    <linearGradient id="curveGradWeb" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#150A5E" stopOpacity={0.25} />
+                      <stop offset="95%" stopColor="#150A5E" stopOpacity={0.02} />
+                    </linearGradient>
+                  </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E4E0D6" vertical={false} />
                   <XAxis
                     dataKey="range"
-                    tick={{ fontSize: 9, fill: "#5B6B82" }}
-                    axisLine={false}
+                    tick={{ fontSize: 10, fill: "#5B6B82" }}
+                    axisLine={{ stroke: "#CBD5E1" }}
                     tickLine={false}
                   />
                   <YAxis
@@ -620,28 +644,34 @@ export const ClassReportPage: React.FC<ClassReportPageProps> = ({ userRole }) =>
                     tick={{ fontSize: 10, fill: "#5B6B82" }}
                     axisLine={false}
                     tickLine={false}
-                    width={24}
+                    width={28}
                   />
                   <Tooltip
-                    contentStyle={{ backgroundColor: "#FFFFFF", borderColor: "#E4E0D6", borderRadius: "4px", fontSize: "11px" }}
+                    contentStyle={{ backgroundColor: "#FFFFFF", borderColor: "#E4E0D6", borderRadius: "6px", fontSize: "11px" }}
                     formatter={(value: any, name: any, props: any) => [
                       `${value} élève(s)`,
                       props.payload?.label || name,
                     ]}
                     labelFormatter={(label) => `Tranche : ${label}`}
                   />
-                  <Bar dataKey="count" radius={[4, 4, 0, 0]}>
-                    {reportData.distribution.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
-                    ))}
+                  <Area
+                    type="linear"
+                    dataKey="count"
+                    stroke="#150A5E"
+                    strokeWidth={3}
+                    fillOpacity={1}
+                    fill="url(#curveGradWeb)"
+                    dot={{ r: 5, fill: "#150A5E", stroke: "#FFFFFF", strokeWidth: 2 }}
+                    activeDot={{ r: 7 }}
+                  >
                     <LabelList
                       dataKey="count"
                       position="top"
-                      style={{ fontSize: "10px", fontWeight: 700, fill: "#150A5E" }}
-                      formatter={(v: any) => (Number(v) > 0 ? v : "")}
+                      style={{ fontSize: "11px", fontWeight: 700, fill: "#150A5E" }}
+                      formatter={(v: any) => (Number(v) > 0 ? `${v} él.` : "0")}
                     />
-                  </Bar>
-                </BarChart>
+                  </Area>
+                </AreaChart>
               </ResponsiveContainer>
             </div>
           </div>
@@ -681,7 +711,16 @@ export const ClassReportPage: React.FC<ClassReportPageProps> = ({ userRole }) =>
                       {index + 1}
                     </td>
                     <td className="px-3 py-2 font-medium text-ink">
-                      {row.student.last_name} {row.student.first_name}
+                      <div className="flex items-center gap-1.5">
+                        <span>{row.student.last_name} {row.student.first_name}</span>
+                        <span className={`text-[10px] px-1 py-0.5 rounded font-bold leading-none ${
+                          row.student.gender === "F"
+                            ? "text-pink-700 bg-pink-50 border border-pink-200"
+                            : "text-blue-700 bg-blue-50 border border-blue-200"
+                        }`}>
+                          {row.student.gender || "—"}
+                        </span>
+                      </div>
                     </td>
 
                     {reportData.subjects.map((sub) => {

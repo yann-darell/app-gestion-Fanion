@@ -26,3 +26,5 @@ export * from "./assets/logoBase64";
 export * from "./assets/logoPrimaireBase64";
 export * from "./api/primaryScalesService";
 export * from "./api/studentDirectoryPdfService";
+export * from "./services/globalExamStatsService";
+export * from "./api/globalExamStatsPdfService";

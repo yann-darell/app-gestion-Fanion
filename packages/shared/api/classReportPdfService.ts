@@ -29,9 +29,10 @@ function drawWatermark(page: any, fontBold: any, width: number, height: number) 
 }
 
 /**
- * Dessine un graphique à barres horizontales (distribution) natif dans pdf-lib.
+ * Dessine une courbe de distribution à pics (fréquences par tranche) native dans pdf-lib,
+ * occupant toute la largeur du bas du bordereau avec sommets pointus et étiquettes.
  */
-function drawNativeBarChart(
+function drawNativeCurveChart(
   page: any,
   fontBold: any,
   fontRegular: any,
@@ -41,75 +42,202 @@ function drawNativeBarChart(
   chartWidth: number,
   chartHeight: number
 ) {
-  const items = distribution.filter((d) => d.count > 0);
-  const total = items.reduce((acc, d) => acc + d.count, 0);
+  const total = distribution.reduce((acc, d) => acc + d.count, 0);
 
-  // Titre
-  page.drawText("Distribution des Moyennes par Tranche", {
+  // 1. Fond du cadre du graphique
+  page.drawRectangle({
     x: originX,
-    y: originY + chartHeight + 12,
+    y: originY,
+    width: chartWidth,
+    height: chartHeight,
+    color: rgb(0.985, 0.988, 1),
+    borderColor: rgb(0.82, 0.84, 0.9),
+    borderWidth: 0.8,
+  });
+
+  // 2. Titre et sous-titre
+  page.drawText("COURBE DE DISTRIBUTION DES MOYENNES (PICS D'EFFECTIFS PAR TRANCHE)", {
+    x: originX + 12,
+    y: originY + chartHeight - 12,
     size: 7.5,
     font: fontBold,
     color: rgb(0.082, 0.039, 0.368),
   });
 
-  if (total === 0) {
-    page.drawText("Aucune donnee", {
-      x: originX + chartWidth / 2 - 28,
-      y: originY + chartHeight / 2,
-      size: 7,
-      font: fontRegular,
-      color: rgb(0.5, 0.5, 0.5),
+  page.drawText(`Effectif total évalué : ${total} élève(s)`, {
+    x: originX + chartWidth - 145,
+    y: originY + chartHeight - 12,
+    size: 7,
+    font: fontBold,
+    color: rgb(0.35, 0.4, 0.52),
+  });
+
+  if (!distribution || distribution.length === 0) return;
+
+  // 3. Zone de tracé (Plot Area)
+  const padLeft = 52;
+  const padRight = 50;
+  const padBottom = 24; // Espace pour labels sous l'axe X
+  const padTop = 26;    // Espace pour étiquettes au-dessus des pics
+
+  const plotStartX = originX + padLeft;
+  const plotEndX = originX + chartWidth - padRight;
+  const plotWidth = plotEndX - plotStartX;
+
+  const baselineY = originY + padBottom;
+  const topPlotY = originY + chartHeight - padTop;
+  const plotHeight = topPlotY - baselineY;
+
+  const maxCount = Math.max(...distribution.map((d) => d.count), 1);
+
+  // 4. Lignes de repère horizontales (grille)
+  const gridSteps = [0.25, 0.5, 0.75, 1.0];
+  gridSteps.forEach((ratio) => {
+    const gy = baselineY + ratio * plotHeight;
+    page.drawLine({
+      start: { x: plotStartX - 8, y: gy },
+      end: { x: plotEndX + 8, y: gy },
+      thickness: 0.5,
+      color: rgb(0.88, 0.9, 0.94),
     });
-    return;
+    const labelVal = Math.round(maxCount * ratio);
+    const tickText = `${labelVal} él.`;
+    const tw = fontRegular.widthOfTextAtSize(tickText, 6);
+    page.drawText(tickText, {
+      x: plotStartX - 12 - tw,
+      y: gy - 2,
+      size: 6,
+      font: fontRegular,
+      color: rgb(0.45, 0.5, 0.62),
+    });
+  });
+
+  // Ligne de base (Axe X)
+  page.drawLine({
+    start: { x: plotStartX - 10, y: baselineY },
+    end: { x: plotEndX + 10, y: baselineY },
+    thickness: 1.2,
+    color: rgb(0.35, 0.4, 0.5),
+  });
+  page.drawText("0 él.", {
+    x: plotStartX - 22,
+    y: baselineY - 2,
+    size: 5.5,
+    font: fontRegular,
+    color: rgb(0.45, 0.5, 0.62),
+  });
+
+  // 5. Calcul des coordonnées des sommets / pics (points)
+  const numPoints = distribution.length;
+  const stepX = numPoints > 1 ? plotWidth / (numPoints - 1) : 0;
+
+  const points = distribution.map((item, idx) => {
+    const px = plotStartX + idx * stepX;
+    const py = baselineY + (item.count / maxCount) * plotHeight;
+    return { x: px, y: py, item };
+  });
+
+  // 6. Remplissage sous les sommets (bandes d'appui pastel et lignes de crête verticales)
+  points.forEach((pt) => {
+    const colW = Math.min(stepX * 0.45, 45);
+    if (pt.y > baselineY + 1) {
+      page.drawRectangle({
+        x: pt.x - colW / 2,
+        y: baselineY,
+        width: colW,
+        height: pt.y - baselineY,
+        color: rgb(0.92, 0.94, 0.99),
+      });
+    }
+
+    // Ligne verticale vers le sommet
+    page.drawLine({
+      start: { x: pt.x, y: baselineY },
+      end: { x: pt.x, y: pt.y },
+      thickness: 0.8,
+      color: rgb(0.7, 0.75, 0.88),
+    });
+  });
+
+  // 7. Lignes reliant les pics (Courbe brisée à pics proéminents)
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+
+    page.drawLine({
+      start: { x: p1.x, y: p1.y },
+      end: { x: p2.x, y: p2.y },
+      thickness: 2.8,
+      color: rgb(0.082, 0.039, 0.368),
+    });
   }
 
-  const maxCount = Math.max(...items.map((i) => i.count), 1);
-  const barH = Math.min(11, (chartHeight - items.length * 3) / Math.max(items.length, 1));
-  const labelColW = 80; // largeur réservée aux labels à gauche
-  const barMaxW = chartWidth - labelColW - 30; // largeur maximale des barres
-
-  let curY = originY + chartHeight - barH;
-
-  items.forEach((item) => {
-    // Couleur HEX
-    const hex = item.color.replace("#", "");
+  // 8. Marqueurs au sommet de chaque pic et étiquettes
+  points.forEach((pt) => {
+    const hex = pt.item.color.replace("#", "");
     const r = parseInt(hex.substring(0, 2), 16) / 255;
     const g = parseInt(hex.substring(2, 4), 16) / 255;
     const b = parseInt(hex.substring(4, 6), 16) / 255;
 
-    const barW = Math.max(4, (item.count / maxCount) * barMaxW);
-    const pct = ((item.count / total) * 100).toFixed(0);
+    // Disque au sommet
+    page.drawCircle({
+      x: pt.x,
+      y: pt.y,
+      size: 4.8,
+      color: rgb(r, g, b),
+      borderColor: rgb(0.082, 0.039, 0.368),
+      borderWidth: 1.5,
+    });
+    page.drawCircle({
+      x: pt.x,
+      y: pt.y,
+      size: 2.2,
+      color: rgb(1, 1, 1),
+    });
 
-    // Label (tranche) à gauche
-    const shortLabel = item.range;
-    page.drawText(shortLabel, {
-      x: originX,
-      y: curY + 2,
+    // Valeur au-dessus du pic
+    const pct = total > 0 ? ((pt.item.count / total) * 100).toFixed(0) : "0";
+    const peakText = `${pt.item.count} élève(s)  [${pct}%]`;
+    const peakTextW = fontBold.widthOfTextAtSize(peakText, 7);
+
+    page.drawRectangle({
+      x: pt.x - peakTextW / 2 - 4,
+      y: pt.y + 4.5,
+      width: peakTextW + 8,
+      height: 11,
+      color: pt.item.count > 0 ? rgb(0.95, 0.96, 1) : rgb(0.95, 0.95, 0.95),
+      borderColor: pt.item.count > 0 ? rgb(0.082, 0.039, 0.368) : rgb(0.7, 0.7, 0.7),
+      borderWidth: 0.6,
+    });
+
+    page.drawText(peakText, {
+      x: pt.x - peakTextW / 2,
+      y: pt.y + 7,
+      size: 7,
+      font: fontBold,
+      color: pt.item.count > 0 ? rgb(0.082, 0.039, 0.368) : rgb(0.5, 0.5, 0.5),
+    });
+
+    // 9. Étiquettes sous l'axe X (tranche & appréciation)
+    const rangeText = pt.item.range;
+    const rangeW = fontBold.widthOfTextAtSize(rangeText, 7);
+    page.drawText(rangeText, {
+      x: pt.x - rangeW / 2,
+      y: baselineY - 11,
+      size: 7,
+      font: fontBold,
+      color: rgb(0.12, 0.12, 0.2),
+    });
+
+    const labelText = pt.item.label;
+    const labelW = fontRegular.widthOfTextAtSize(labelText, 6);
+    page.drawText(labelText, {
+      x: pt.x - labelW / 2,
+      y: baselineY - 20,
       size: 6,
       font: fontRegular,
-      color: rgb(0.3, 0.3, 0.3),
+      color: rgb(r * 0.85, g * 0.85, b * 0.85),
     });
-
-    // Barre colorée
-    page.drawRectangle({
-      x: originX + labelColW,
-      y: curY,
-      width: barW,
-      height: barH - 2,
-      color: rgb(r, g, b),
-    });
-
-    // Valeur à droite de la barre
-    page.drawText(`${item.count} (${pct}%)`, {
-      x: originX + labelColW + barW + 4,
-      y: curY + 2,
-      size: 6,
-      font: fontBold,
-      color: rgb(0.2, 0.2, 0.2),
-    });
-
-    curY -= (barH + 3);
   });
 }
 
@@ -121,7 +249,7 @@ function drawNativeBarChart(
 export async function generateClassReportPdf(
   options: GenerateClassReportPdfOptions
 ): Promise<Uint8Array> {
-  const { reportData, className, periodLabel, chartImageBase64, isPrimary } = options;
+  const { reportData, className, periodLabel, isPrimary } = options;
   const settings: SchoolSettings = await getSchoolSettings();
 
   // Dimensions A4 Paysage : 841.89 pt x 595.28 pt
@@ -156,19 +284,7 @@ export async function generateClassReportPdf(
     console.warn("Avertissement: Logo non chargé sur le bordereau:", e);
   }
 
-  // Image capturée du graphique (Recharts DOM) si fournie
-  let chartImage: any = null;
-  if (chartImageBase64) {
-    try {
-      const cleanBase64 = chartImageBase64.replace(/^data:image\/png;base64,/, "");
-      const chartBuffer = Uint8Array.from(atob(cleanBase64), (c) => c.charCodeAt(0));
-      chartImage = await pdfDoc.embedPng(chartBuffer);
-    } catch (cErr) {
-      console.warn("Avertissement: Impossible d'embarquer l'image PNG Recharts, bascule vers le tracé natif:", cErr);
-    }
-  }
-
-  const rowsPerPage = 18;
+  const rowsPerPage = 15;
   const totalStudents = reportData.rows.length;
   const totalPages = Math.max(1, Math.ceil(totalStudents / rowsPerPage));
 
@@ -234,7 +350,10 @@ export async function generateClassReportPdf(
       color: inkColor,
     });
 
-    page.drawText(`CLASSE : ${className.toUpperCase()}  •  ${periodLabel.toUpperCase()}`, {
+    const totalBoys = reportData.stats.totalBoys ?? reportData.rows.filter((r) => r.student.gender === "M").length;
+    const totalGirls = reportData.stats.totalGirls ?? reportData.rows.filter((r) => r.student.gender === "F").length;
+
+    page.drawText(`CLASSE : ${className.toUpperCase()}  •  ${periodLabel.toUpperCase()}  •  EFFECTIF : ${totalStudents} (${totalGirls} F / ${totalBoys} G)`, {
       x: titleBoxX + 12,
       y: topY - 32,
       size: 8,
@@ -375,8 +494,9 @@ export async function generateClassReportPdf(
       cX += numColWidth;
 
       // Nom de l'élève
-      const fullName = `${row.student.last_name.toUpperCase()} ${row.student.first_name || ""}`;
-      const truncatedName = fullName.length > 25 ? fullName.slice(0, 23) + "…" : fullName;
+      const genderTag = row.student.gender ? ` (${row.student.gender})` : "";
+      const fullName = `${row.student.last_name.toUpperCase()} ${row.student.first_name || ""}${genderTag}`;
+      const truncatedName = fullName.length > 27 ? fullName.slice(0, 25) + "…" : fullName;
       page.drawText(truncatedName, {
         x: cX + 4,
         y: curRowY + 5,
@@ -481,18 +601,37 @@ export async function generateClassReportPdf(
 
     curRowY = subjectAvgRowY;
 
-    // ── Dernière page : intégration Métriques + Graphique Donut ──
+    // ── Dernière page : intégration Courbe pleine largeur + Synthèse & Signature ──
     const isLastPage = pageIdx === totalPages - 1;
     if (isLastPage) {
-      const bottomAreaTop = curRowY - 14;
+      // 1. Graphique Courbe à pics (sur TOUTE LA LARGEUR, agrandi en hauteur à 120 pt)
+      const chartTopY = curRowY - 8;
+      const chartH = 120;
+      const chartY = chartTopY - chartH;
 
-      // Encadré Métriques de synthèse (à gauche)
-      const metricsWidth = 320;
+      drawNativeCurveChart(
+        page,
+        fontBold,
+        fontRegular,
+        reportData.distribution,
+        startX,
+        chartY,
+        tableWidth,
+        chartH
+      );
+
+      // 2. Juste en dessous du graphique : Synthèse (gauche) et Signature (droite)
+      const bottomBlocksTop = chartY - 7;
+      const bottomBlocksH = 58;
+      const bottomBlocksY = bottomBlocksTop - bottomBlocksH;
+
+      // Encadré Synthèse de la classe (à gauche)
+      const metricsWidth = tableWidth - 250;
       page.drawRectangle({
         x: startX,
-        y: bottomAreaTop - 75,
+        y: bottomBlocksY,
         width: metricsWidth,
-        height: 75,
+        height: bottomBlocksH,
         borderColor: inkColor,
         borderWidth: 0.8,
         color: headerBgColor,
@@ -500,78 +639,49 @@ export async function generateClassReportPdf(
 
       page.drawText("SYNTHÈSE DE LA CLASSE", {
         x: startX + 10,
-        y: bottomAreaTop - 14,
-        size: 8,
+        y: bottomBlocksTop - 13,
+        size: 7.5,
         font: fontBold,
         color: inkColor,
       });
 
-      page.drawText(`• Effectif noté : ${reportData.stats.rankedStudentsCount} / ${reportData.stats.totalStudents} élèves`, {
-        x: startX + 10,
-        y: bottomAreaTop - 28,
-        size: 7,
-        font: fontRegular,
-        color: inkColor,
-      });
+      page.drawText(
+        `• Effectif : ${reportData.stats.totalStudents} élèves (${totalGirls} filles, ${totalBoys} garçons)  |  Noté(s) : ${reportData.stats.rankedStudentsCount} / ${reportData.stats.totalStudents}`,
+        {
+          x: startX + 10,
+          y: bottomBlocksTop - 25,
+          size: 6.5,
+          font: fontRegular,
+          color: inkColor,
+        }
+      );
 
-      page.drawText(`• Moyenne générale de la classe : ${reportData.stats.classAverageDisplay} / 20`, {
-        x: startX + 10,
-        y: bottomAreaTop - 40,
-        size: 7,
-        font: fontRegular,
-        color: inkColor,
-      });
+      page.drawText(
+        `• Moyenne générale : ${reportData.stats.classAverageDisplay} / 20  |  Extrêmes : Forte = ${reportData.stats.maxAverageDisplay}  •  Faible = ${reportData.stats.minAverageDisplay}`,
+        {
+          x: startX + 10,
+          y: bottomBlocksTop - 37,
+          size: 6.5,
+          font: fontRegular,
+          color: inkColor,
+        }
+      );
 
-      page.drawText(`• Extrêmes : Plus forte note = ${reportData.stats.maxAverageDisplay}  |  Plus faible = ${reportData.stats.minAverageDisplay}`, {
-        x: startX + 10,
-        y: bottomAreaTop - 52,
-        size: 7,
-        font: fontRegular,
-        color: inkColor,
-      });
-
-      const txReussite = reportData.stats.successRate !== null ? `${reportData.stats.successRate.toFixed(1)}%` : "NC";
+      const txReussite =
+        reportData.stats.successRate !== null ? `${reportData.stats.successRate.toFixed(1)}%` : "NC";
       page.drawText(`• Taux de réussite (moyennes >= 10/20) : ${txReussite}`, {
         x: startX + 10,
-        y: bottomAreaTop - 64,
-        size: 7,
+        y: bottomBlocksTop - 49,
+        size: 6.5,
         font: fontBold,
         color: emeraldColor,
       });
 
-      // Intégration du Graphique à Barres (distribution) — à droite des métriques
-      const chartAreaX = startX + metricsWidth + 25;
-      const chartAreaWidth = tableWidth - metricsWidth - 25;
-
-      if (chartImage) {
-        // Option 1 : Image PNG haute fidélité capturée depuis Recharts
-        const imgH = 80;
-        const imgW = Math.min(chartAreaWidth, 260);
-        page.drawImage(chartImage, {
-          x: chartAreaX + (chartAreaWidth - imgW) / 2,
-          y: bottomAreaTop - imgH - 5,
-          width: imgW,
-          height: imgH,
-        });
-      } else {
-        // Option 2 : Rendu natif vectoriel à barres dans pdf-lib
-        drawNativeBarChart(
-          page,
-          fontBold,
-          fontRegular,
-          reportData.distribution,
-          chartAreaX,
-          bottomAreaTop - 80,
-          Math.min(chartAreaWidth, 360),
-          68
-        );
-      }
-
-      // ── Zone Signature + Cachet (dernière page, bas à droite) ──
-      const sigBoxW = 220;
-      const sigBoxH = 58;
-      const sigBoxX = width - sigBoxW - startX;
-      const sigBoxY = 38; // juste au-dessus du pied de page
+      // Zone Signature & Cachet (droite)
+      const sigBoxW = 235;
+      const sigBoxH = bottomBlocksH;
+      const sigBoxX = startX + tableWidth - sigBoxW;
+      const sigBoxY = bottomBlocksY;
 
       page.drawRectangle({
         x: sigBoxX,
@@ -591,10 +701,9 @@ export async function generateClassReportPdf(
         color: inkColor,
       });
 
-      // Ligne de signature (trait fin)
       page.drawLine({
-        start: { x: sigBoxX + 8, y: sigBoxY + 24 },
-        end: { x: sigBoxX + sigBoxW - 8, y: sigBoxY + 24 },
+        start: { x: sigBoxX + 8, y: sigBoxY + 22 },
+        end: { x: sigBoxX + sigBoxW - 8, y: sigBoxY + 22 },
         thickness: 0.5,
         color: rgb(0.6, 0.6, 0.7),
       });
@@ -761,7 +870,9 @@ function drawAveragesSynthesisBlock(
     borderWidth: 0.5,
   });
 
-  const kpiText1 = `Effectif Total : ${totalStudents} eleves  |  Ayant compose : ${totalRanked}  |  Non classes : ${studentsUnranked.length}`;
+  const totalBoys = reportData.stats.totalBoys ?? 0;
+  const totalGirls = reportData.stats.totalGirls ?? 0;
+  const kpiText1 = `Effectif Total : ${totalStudents} eleves (${totalGirls} Filles, ${totalBoys} Garcons)  |  Ayant compose : ${totalRanked}  |  Non classes : ${studentsUnranked.length}`;
   page.drawText(kpiText1, {
     x: startX + 8,
     y: curY - 10,
@@ -1254,7 +1365,9 @@ export async function generateClassAveragesReportPdf(
       color: inkColor,
     });
 
-    const subTitle = `CLASSE : ${className.toUpperCase()}   |   PERIODE : ${periodLabel.toUpperCase()}   |   EFFECTIF : ${totalStudents} ELEVE(S)`;
+    const totalBoys = reportData.stats.totalBoys ?? sortedRows.filter((r) => r.student.gender === "M").length;
+    const totalGirls = reportData.stats.totalGirls ?? sortedRows.filter((r) => r.student.gender === "F").length;
+    const subTitle = `CLASSE : ${className.toUpperCase()}   |   PERIODE : ${periodLabel.toUpperCase()}   |   EFFECTIF : ${totalStudents} (${totalGirls} F / ${totalBoys} G)`;
     const subTitleW = fontBold.widthOfTextAtSize(subTitle, 7.5);
     page.drawText(subTitle, {
       x: startX + (tableWidth - subTitleW) / 2,
@@ -1349,7 +1462,8 @@ export async function generateClassAveragesReportPdf(
       });
 
       // NOM ET PRENOMS
-      const rawName = `${row.student.last_name || ""} ${row.student.first_name || ""}`.trim();
+      const genderTag = row.student.gender ? ` (${row.student.gender})` : "";
+      const rawName = `${row.student.last_name || ""} ${row.student.first_name || ""}${genderTag}`.trim();
       const displayName = rawName.length > 36 ? rawName.substring(0, 34) + ".." : rawName;
       page.drawText(displayName, {
         x: startX + colRankW + 8,

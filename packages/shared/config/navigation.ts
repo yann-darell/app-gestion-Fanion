@@ -96,6 +96,13 @@ export const NAVIGATION_ITEMS: NavItemConfig[] = [
     category: "Évaluations & Examens",
     allowedRoles: ["principal", "directeur_etudes"],
   },
+  {
+    id: "reports-global-stats",
+    to: "/reports/global-stats",
+    label: "Statistiques globales",
+    category: "Évaluations & Examens",
+    allowedRoles: ["principal", "directeur_etudes"],
+  },
 
   // --- Finance & Tarification ---
   {
