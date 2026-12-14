@@ -1,4 +1,7 @@
 import { supabase } from "./supabaseClient";
+import { deduplicatePrimarySubEvaluations } from "./gradeCalculations";
+
+export { deduplicatePrimarySubEvaluations };
 
 export interface GradeRecord {
   id: string;
@@ -112,6 +115,35 @@ export async function upsertGrade(input: UpsertGradeInput): Promise<GradeRecord>
 }
 
 /**
+ * Insère ou met à jour un lot de notes en une seule requête atomique.
+ */
+export async function upsertGradesBatch(inputs: UpsertGradeInput[]): Promise<void> {
+  if (inputs.length === 0) return;
+
+  for (const input of inputs) {
+    if (input.score < 0 || input.score > 20) {
+      throw new Error("Toutes les notes doivent être comprises entre 0 et 20.");
+    }
+  }
+
+  const { error } = await supabase
+    .from("grades")
+    .upsert(
+      inputs.map((input) => ({
+        student_id: input.student_id,
+        subject_id: input.subject_id,
+        sequence_id: input.sequence_id,
+        score: input.score,
+      })),
+      {
+        onConflict: "student_id,subject_id,sequence_id",
+      }
+    );
+
+  if (error) throw error;
+}
+
+/**
  * Supprime une note par son ID.
  */
 export async function deleteGrade(id: string): Promise<void> {
@@ -136,6 +168,26 @@ export async function deleteGradeByCriteria(
   if (error) throw error;
 }
 
+
+/**
+ * Récupère toutes les compétences évaluées d'une classe pour une séquence donnée.
+ */
+export async function listSequenceCompetencies(
+  classId: string,
+  sequenceId: string
+): Promise<SequenceCompetencyRecord[]> {
+  const { data, error } = await supabase
+    .from("sequence_competencies")
+    .select("*")
+    .eq("class_id", classId)
+    .eq("sequence_id", sequenceId);
+
+  if (error) {
+    console.error("Erreur lecture compétences séquence:", error);
+    return [];
+  }
+  return data || [];
+}
 
 /**
  * Récupère la compétence évaluée pour une classe, une matière et une séquence.
@@ -190,6 +242,24 @@ export async function upsertSequenceCompetency(
 
   if (error) throw error;
   return data;
+}
+
+/**
+ * Supprime la compétence évaluée pour une classe, une matière et une séquence.
+ */
+export async function deleteSequenceCompetency(
+  classId: string,
+  subjectId: string,
+  sequenceId: string
+): Promise<void> {
+  const { error } = await supabase
+    .from("sequence_competencies")
+    .delete()
+    .eq("class_id", classId)
+    .eq("subject_id", subjectId)
+    .eq("sequence_id", sequenceId);
+
+  if (error) throw error;
 }
 
 /**
@@ -331,9 +401,11 @@ export async function listPrimaryApcStructure(level?: string) {
   if (domainsRes.error) throw domainsRes.error;
   if (subsRes.error) throw subsRes.error;
 
+  const cleanedSubs = deduplicatePrimarySubEvaluations(subsRes.data || []);
+
   return {
     domains: domainsRes.data || [],
-    subEvaluations: subsRes.data || [],
+    subEvaluations: cleanedSubs,
     scales: scalesRes.data || [],
   };
 }

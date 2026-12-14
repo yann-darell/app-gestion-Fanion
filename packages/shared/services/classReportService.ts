@@ -1,4 +1,4 @@
-import { listGrades } from "../api/grades";
+import { listGrades, deduplicatePrimarySubEvaluations } from "../api/grades";
 import { listStudents, StudentRecord } from "../api/students";
 import {
   listSubjects,
@@ -367,7 +367,7 @@ async function generatePrimaryClassReportInternal(
   ]);
 
   const domainList = domains || [];
-  const subEvalList = subEvals || [];
+  const subEvalList = deduplicatePrimarySubEvaluations(subEvals || []);
   const scaleList = scales || [];
 
   const scaleMap = new Map<string, number>();

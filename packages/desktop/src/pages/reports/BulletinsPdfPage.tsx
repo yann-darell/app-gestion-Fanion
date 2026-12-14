@@ -114,7 +114,10 @@ export const BulletinsPdfPage: React.FC<BulletinsPdfPageProps> = ({ userRole }) 
               yearId = latestYear?.id;
             }
 
-            const months = await listPrimaryMonths(yearId);
+            let months = await listPrimaryMonths(yearId);
+            if (months.length === 0 && yearId) {
+              months = await listPrimaryMonths();
+            }
             setPrimaryMonths(months);
             if (months.length > 0) {
               setSelectedPrimaryPeriodId((prev) =>

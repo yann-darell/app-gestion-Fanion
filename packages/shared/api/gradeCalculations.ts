@@ -19,6 +19,59 @@ export function getSubjectLetterGrade(score: number): string {
 }
 
 /**
+ * Calcule l'appréciation officielle d'une matière à partir d'une note sur 20.
+ * Barème :
+ * - 0 à 10         -> Non acquis
+ * - 10,01 à 14,99  -> En cours d'acquisition
+ * - 15 à 18        -> Acquis
+ * - 18,01 à 20     -> Expert
+ */
+export function getSubjectAppreciation(score: number | null | undefined): string {
+  if (score === null || score === undefined || isNaN(score)) return "NC";
+  const rounded = Math.round(score * 100) / 100;
+  if (rounded <= 10) return "Non acquis";
+  if (rounded < 15) return "En cours d'acquisition";
+  if (rounded <= 18) return "Acquis";
+  return "Expert";
+}
+
+/**
+ * Supprime les doublons de sous-évaluations « Pratique » (en particulier la 2ème
+ * occurrence sur une même compétence/domaine qui fausse les totaux et moyennes).
+ * Conserve toujours la 1ère occurrence selon `order_index`.
+ */
+export function deduplicatePrimarySubEvaluations<
+  T extends { id: string; domain_id: string; label: string; order_index: number }
+>(subEvaluations: T[]): T[] {
+  const sorted = [...subEvaluations].sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
+  const seenPratiqueByDomain = new Set<string>();
+  const seenLabelByDomain = new Set<string>();
+
+  return sorted.filter((sub) => {
+    const normalizedLabel = (sub.label || "")
+      .replace(/^\d+\s*:\s*/, "")
+      .trim()
+      .toLowerCase();
+    const labelKey = `${sub.domain_id}::${normalizedLabel}`;
+
+    if (normalizedLabel.includes("pratique")) {
+      if (seenPratiqueByDomain.has(sub.domain_id)) {
+        return false;
+      }
+      seenPratiqueByDomain.add(sub.domain_id);
+    }
+
+    if (normalizedLabel && seenLabelByDomain.has(labelKey)) {
+      return false;
+    }
+    if (normalizedLabel) {
+      seenLabelByDomain.add(labelKey);
+    }
+    return true;
+  });
+}
+
+/**
  * Calcule le code d'appréciation global à partir de la moyenne trimestrielle générale (0 à 20).
  * Formule officielle Le Fanion :
  * < 10 -> CNA | 10–11.99 -> CMA | 12–13.99 -> CA | 14–15.99 -> CBA | 16–20 -> CTBA

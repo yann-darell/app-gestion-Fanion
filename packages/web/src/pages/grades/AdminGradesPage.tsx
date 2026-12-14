@@ -1,23 +1,29 @@
 import React, { useState, useEffect, useCallback, useMemo } from "react";
-import { CheckIcon, CheckCircleIcon, AlertTriangleIcon } from "../../components/ui/Icons";
+import { CheckIcon, CheckCircleIcon, AlertTriangleIcon, SaveIcon } from "../../components/ui/Icons";
 import {
   listClasses,
   listSubjects,
+  listCoefficients,
+  listAssignments,
   listSequences,
   listStudents,
   listGrades,
-  upsertGrade,
-  getSubjectLetterGrade,
+  upsertGradesBatch,
+  deleteGradeByCriteria,
+  listSequenceCompetencies,
+  upsertSequenceCompetency,
+  deleteSequenceCompetency,
   ClassRecord,
   SubjectRecord,
   SequenceRecord,
   GradeRecord,
+  AssignmentRecord,
+  UpsertGradeInput,
   useSelectionPersistence,
   listPrimaryMonths,
   listPrimaryApcStructure,
   listPrimaryGrades,
   upsertPrimaryGrade,
-  deleteGradeByCriteria,
   deletePrimaryGradeByCriteria,
   getOrCreatePrimaryEvaluationForMonth,
   supabase,
@@ -55,8 +61,16 @@ interface PrimaryScale {
   max_score: number;
 }
 
-// score map : student_id → sub_evaluation_id → score
+interface ClassSubjectItem extends SubjectRecord {
+  coefficient: number;
+  groupLabel?: string;
+}
+
+// score map primaire : student_id → sub_evaluation_id → score
 type PrimaryGradeMap = Record<string, Record<string, number>>;
+
+// matrice collège : student_id → subject_id → raw input string
+type CollegeGradesMatrix = Record<string, Record<string, string>>;
 
 interface AdminGradesPageProps {
   userRole?: string;
@@ -71,19 +85,25 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
   const [classes, setClasses] = useState<ClassRecord[]>([]);
   const [selectedClassId, setSelectedClassId] = useSelectionPersistence<string>("adminGradeClassId", "");
 
-  // ── Collège : Matière / Séquence ───────────────────────────────────────────
-  const [subjects, setSubjects] = useState<SubjectRecord[]>([]);
-  const [selectedSubjectId, setSelectedSubjectId] = useSelectionPersistence<string>("adminGradeSubjectId", "");
+  // ── Collège : Séquence, Matières de la classe, Notes (Bordereau) & Compétences
+  const [classSubjects, setClassSubjects] = useState<ClassSubjectItem[]>([]);
+  const [assignments, setAssignments] = useState<AssignmentRecord[]>([]);
   const [sequences, setSequences] = useState<SequenceRecord[]>([]);
   const [selectedSequenceId, setSelectedSequenceId] = useSelectionPersistence<string>("adminGradeSequenceId", "");
   const [students, setStudents] = useState<any[]>([]);
-  const [gradesMap, setGradesMap] = useState<Record<string, number>>({});
-  const [initialGradesMap, setInitialGradesMap] = useState<Record<string, number>>({});
-  const [savedStatusMap, setSavedStatusMap] = useState<Record<string, boolean>>({});
+  const [activeCollegeTab, setActiveCollegeTab] = useState<"grades" | "competencies">("grades");
+
+  const [gradesMatrix, setGradesMatrix] = useState<CollegeGradesMatrix>({});
+  const [initialGradesMatrix, setInitialGradesMatrix] = useState<CollegeGradesMatrix>({});
+  const [savedCellsMap, setSavedCellsMap] = useState<Record<string, boolean>>({});
+
+  const [competenciesMap, setCompetenciesMap] = useState<Record<string, string>>({});
+  const [initialCompetenciesMap, setInitialCompetenciesMap] = useState<Record<string, string>>({});
+  const [savedCompetenciesMap, setSavedCompetenciesMap] = useState<Record<string, boolean>>({});
+
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
-  const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [unassignedList, setUnassignedList] = useState<any[]>([]);
 
   // ── Primaire APC : Mois + Structure ───────────────────────────────────────
   const [primaryMonths, setPrimaryMonths] = useState<PrimaryMonthRecord[]>([]);
@@ -105,7 +125,7 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
   const [isPrimaryClass, setIsPrimaryClass] = useState(false);
 
   // ──────────────────────────────────────────────────────────────────────────
-  // 1. Chargement initial : toutes les classes + séquences
+  // 1. Chargement initial : utilisateur, classes + séquences
   // ──────────────────────────────────────────────────────────────────────────
   useEffect(() => {
     const init = async () => {
@@ -113,7 +133,12 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
         setLoadingInitial(true);
         setError(null);
 
-        const [cls, seqs] = await Promise.all([listClasses(), listSequences()]);
+        const [sessionRes, cls, seqs] = await Promise.all([
+          supabase.auth.getSession(),
+          listClasses(),
+          listSequences(),
+        ]);
+        setCurrentUserId(sessionRes.data?.session?.user?.id || null);
         setClasses(cls);
         setSequences(seqs);
 
@@ -165,12 +190,28 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
     if (isPrim) {
       await fetchPrimaryData(classId, targetClass?.level || "");
     } else {
-      const subs = await listSubjects(targetClass?.division_id);
-      setSubjects(subs);
-      if (subs.length > 0 && (!selectedSubjectId || !subs.some((s) => s.id === selectedSubjectId))) {
-        setSelectedSubjectId(subs[0].id);
-      } else if (subs.length === 0) {
-        setSelectedSubjectId("");
+      const [coeffs, allSubs, classAssigns] = await Promise.all([
+        listCoefficients(classId),
+        listSubjects(targetClass?.division_id),
+        listAssignments({ classId }).catch(() => [] as AssignmentRecord[]),
+      ]);
+      setAssignments(classAssigns);
+
+      if (coeffs.length > 0) {
+        const mapped: ClassSubjectItem[] = coeffs
+          .map((c): ClassSubjectItem | null => {
+            const sub = c.subjects || allSubs.find((s) => s.id === c.subject_id);
+            if (!sub) return null;
+            return {
+              ...sub,
+              coefficient: c.coefficient,
+              groupLabel: c.subject_groups?.label,
+            };
+          })
+          .filter((s): s is ClassSubjectItem => s !== null);
+        setClassSubjects(mapped);
+      } else {
+        setClassSubjects(allSubs.map((s) => ({ ...s, coefficient: 1 })));
       }
     }
   };
@@ -194,7 +235,10 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
         yearId = latestYear?.id;
       }
 
-      const months = await listPrimaryMonths(yearId);
+      let months = await listPrimaryMonths(yearId);
+      if (months.length === 0 && yearId) {
+        months = await listPrimaryMonths();
+      }
       setPrimaryMonths(months);
 
       if (months.length > 0) {
@@ -212,48 +256,60 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
     }
   };
 
-  const handleClassChange = async (newClassId: string) => {
-    setSelectedClassId(newClassId);
-    setStudents([]);
-    setGradesMap({});
-    setInitialGradesMap({});
-    setPrimaryGradeMap({});
-    setPrimaryEvalId("");
-    setError(null);
-    setSuccessMessage(null);
-    await fetchSubjectsAndDetectDivision(newClassId);
-  };
-
   // ──────────────────────────────────────────────────────────────────────────
-  // 3a. COLLÈGE : Charger élèves + notes quand classe/matière/séquence change
+  // 3a. COLLÈGE : Charger élèves + toutes les notes + toutes les compétences
   // ──────────────────────────────────────────────────────────────────────────
-  useEffect(() => {
-    if (!isPrimaryClass && selectedClassId && selectedSubjectId && selectedSequenceId) {
-      fetchCollegeGrades(selectedClassId, selectedSubjectId, selectedSequenceId);
-    }
-  }, [isPrimaryClass, selectedClassId, selectedSubjectId, selectedSequenceId]);
-
-  const fetchCollegeGrades = async (classId: string, subjectId: string, sequenceId: string) => {
+  const fetchCollegeBordereau = useCallback(async (classId: string, sequenceId: string) => {
     try {
       setLoadingGrades(true);
       setError(null);
       setSuccessMessage(null);
 
-      const fullStudents = await listStudents({ classId, status: "active" });
+      const [fullStudents, gradesData, compsData] = await Promise.all([
+        listStudents({ classId, status: "active" }),
+        listGrades({ class_id: classId, sequence_id: sequenceId }),
+        listSequenceCompetencies(classId, sequenceId),
+      ]);
+
       setStudents(fullStudents);
 
-      const gradesData: GradeRecord[] = await listGrades({ class_id: classId, subject_id: subjectId, sequence_id: sequenceId });
-      const gMap: Record<string, number> = {};
-      gradesData.forEach((g) => { gMap[g.student_id] = g.score; });
-      setGradesMap(gMap);
-      setInitialGradesMap({ ...gMap });
-      setSavedStatusMap({});
+      const matrix: CollegeGradesMatrix = {};
+      fullStudents.forEach((st) => {
+        matrix[st.id] = {};
+      });
+      gradesData.forEach((g: GradeRecord) => {
+        if (!matrix[g.student_id]) matrix[g.student_id] = {};
+        matrix[g.student_id][g.subject_id] = String(g.score);
+      });
+
+      const matrixClone: CollegeGradesMatrix = {};
+      Object.keys(matrix).forEach((sid) => {
+        matrixClone[sid] = { ...matrix[sid] };
+      });
+
+      setGradesMatrix(matrix);
+      setInitialGradesMatrix(matrixClone);
+      setSavedCellsMap({});
+
+      const cMap: Record<string, string> = {};
+      compsData.forEach((c) => {
+        cMap[c.subject_id] = c.description || "";
+      });
+      setCompetenciesMap(cMap);
+      setInitialCompetenciesMap({ ...cMap });
+      setSavedCompetenciesMap({});
     } catch (err: any) {
-      setError(err.message || "Impossible de charger les notes.");
+      setError(err.message || "Impossible de charger le bordereau de notes.");
     } finally {
       setLoadingGrades(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!isPrimaryClass && selectedClassId && selectedSequenceId) {
+      fetchCollegeBordereau(selectedClassId, selectedSequenceId);
+    }
+  }, [isPrimaryClass, selectedClassId, selectedSequenceId, fetchCollegeBordereau]);
 
   // ──────────────────────────────────────────────────────────────────────────
   // 3b. PRIMAIRE : Charger élèves + notes APC quand classe ou mois change
@@ -301,129 +357,270 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
   }, [isPrimaryClass, selectedClassId, selectedMonthId, loadPrimaryGradesForMonth]);
 
   // ──────────────────────────────────────────────────────────────────────────
-  // 4. Calculs et Handlers Collège
+  // 4. Calculs et Handlers Collège (Bordereau + Compétences)
   // ──────────────────────────────────────────────────────────────────────────
-  const pendingChanges = useMemo(() => {
-    const changes: { studentId: string; oldScore?: number; newScore?: number }[] = [];
+  const normalizeCellChange = (oldRaw: string | undefined, newRaw: string | undefined): boolean => {
+    const oldStr = (oldRaw ?? "").trim();
+    const newStr = (newRaw ?? "").trim();
+    if (oldStr === newStr) return false;
+    if (oldStr !== "" && newStr !== "") {
+      const oldNum = Number(oldStr);
+      const newNum = Number(newStr);
+      if (!isNaN(oldNum) && !isNaN(newNum) && oldNum === newNum) return false;
+    }
+    return true;
+  };
+
+  const pendingGradeChanges = useMemo(() => {
+    const changes: { studentId: string; subjectId: string; oldStr: string; newStr: string }[] = [];
     students.forEach((s) => {
-      const oldScore = initialGradesMap[s.id];
-      const newScore = gradesMap[s.id];
-      if (oldScore !== newScore) {
-        changes.push({ studentId: s.id, oldScore, newScore });
+      classSubjects.forEach((sub) => {
+        const oldStr = initialGradesMatrix[s.id]?.[sub.id] ?? "";
+        const newStr = gradesMatrix[s.id]?.[sub.id] ?? "";
+        if (normalizeCellChange(oldStr, newStr)) {
+          changes.push({ studentId: s.id, subjectId: sub.id, oldStr, newStr });
+        }
+      });
+    });
+    return changes;
+  }, [students, classSubjects, initialGradesMatrix, gradesMatrix]);
+
+  const pendingCompetencyChanges = useMemo(() => {
+    const changes: { subjectId: string; oldDesc: string; newDesc: string }[] = [];
+    classSubjects.forEach((sub) => {
+      const oldDesc = (initialCompetenciesMap[sub.id] ?? "").trim();
+      const newDesc = (competenciesMap[sub.id] ?? "").trim();
+      if (oldDesc !== newDesc) {
+        changes.push({ subjectId: sub.id, oldDesc, newDesc });
       }
     });
     return changes;
-  }, [students, initialGradesMap, gradesMap]);
+  }, [classSubjects, initialCompetenciesMap, competenciesMap]);
 
-  const hasPendingChanges = pendingChanges.length > 0;
+  const totalPendingCount = pendingGradeChanges.length + pendingCompetencyChanges.length;
+  const hasPendingChanges = totalPendingCount > 0;
 
-  const totalStudentsCount = students.length;
-  const gradedStudents = useMemo(() => {
-    return students.filter((s) => gradesMap[s.id] !== undefined && !isNaN(gradesMap[s.id]));
-  }, [students, gradesMap]);
-  const gradedStudentsCount = gradedStudents.length;
+  const filledCompetenciesCount = useMemo(() => {
+    return classSubjects.filter((sub) => (competenciesMap[sub.id] ?? "").trim().length > 0).length;
+  }, [classSubjects, competenciesMap]);
 
-  const unassignedStudents = useMemo(() => {
-    return students.filter((s) => gradesMap[s.id] === undefined || isNaN(gradesMap[s.id]));
-  }, [students, gradesMap]);
-
-  const handleScoreChange = (studentId: string, valueStr: string) => {
-    setSuccessMessage(null);
-    const trimmed = valueStr.trim();
-    if (trimmed === "") {
-      setGradesMap((prev) => {
-        const copy = { ...prev };
-        delete copy[studentId];
-        return copy;
-      });
-      return;
+  const handleClassChange = async (newClassId: string) => {
+    if (!isPrimaryClass && hasPendingChanges) {
+      const proceed = window.confirm(
+        "Vous avez des modifications non enregistrées. Changer de classe annulera ces modifications. Continuer ?"
+      );
+      if (!proceed) return;
     }
-    const val = parseFloat(trimmed);
-    if (!isNaN(val)) {
-      setGradesMap((prev) => ({ ...prev, [studentId]: val }));
+
+    setSelectedClassId(newClassId);
+    setStudents([]);
+    setGradesMatrix({});
+    setInitialGradesMatrix({});
+    setCompetenciesMap({});
+    setInitialCompetenciesMap({});
+    setPrimaryGradeMap({});
+    setPrimaryEvalId("");
+    setError(null);
+    setSuccessMessage(null);
+    await fetchSubjectsAndDetectDivision(newClassId);
+  };
+
+  const handleSequenceChange = (newSeqId: string) => {
+    if (hasPendingChanges) {
+      const proceed = window.confirm(
+        "Vous avez des modifications non enregistrées. Changer de séquence annulera ces modifications. Continuer ?"
+      );
+      if (!proceed) return;
+    }
+    setSelectedSequenceId(newSeqId);
+  };
+
+  const handleCellScoreChange = (studentId: string, subjectId: string, valueStr: string) => {
+    setSuccessMessage(null);
+    setError(null);
+    setGradesMatrix((prev) => ({
+      ...prev,
+      [studentId]: {
+        ...(prev[studentId] || {}),
+        [subjectId]: valueStr,
+      },
+    }));
+  };
+
+  const handleCompetencyChange = (subjectId: string, description: string) => {
+    setSuccessMessage(null);
+    setError(null);
+    setCompetenciesMap((prev) => ({
+      ...prev,
+      [subjectId]: description,
+    }));
+  };
+
+  const handleCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    rowIdx: number,
+    colIdx: number
+  ) => {
+    if (e.key === "ArrowDown" || e.key === "Enter") {
+      e.preventDefault();
+      const next = document.querySelector<HTMLInputElement>(
+        `input[data-grade-row="${rowIdx + 1}"][data-grade-col="${colIdx}"]`
+      );
+      next?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const prev = document.querySelector<HTMLInputElement>(
+        `input[data-grade-row="${rowIdx - 1}"][data-grade-col="${colIdx}"]`
+      );
+      prev?.focus();
     }
   };
 
-  const handleScoreBlur = (studentId: string) => {
-    const score = gradesMap[studentId];
-    if (score !== undefined && !isNaN(score)) {
-      if (score < 0 || score > 20) {
-        setError(`Note invalide (${score}). La note doit être comprise entre 0 et 20.`);
-      } else {
-        setError(null);
+  const computeStudentLiveAverage = (studentId: string): string => {
+    const row = gradesMatrix[studentId];
+    if (!row) return "NC";
+    let totalPoints = 0;
+    let totalCoefs = 0;
+    for (const sub of classSubjects) {
+      const raw = (row[sub.id] ?? "").trim();
+      if (raw === "") continue;
+      const num = Number(raw);
+      if (!isNaN(num) && num >= 0 && num <= 20) {
+        totalPoints += num * sub.coefficient;
+        totalCoefs += sub.coefficient;
       }
     }
+    if (totalCoefs === 0) return "NC";
+    return (totalPoints / totalCoefs).toFixed(2);
   };
 
-  const handleStartSave = () => {
+  const getTeacherForSubject = (subjectId: string): string => {
+    const match = assignments.find((a) => a.subject_id === subjectId);
+    return match?.profiles?.full_name || "Non assigné";
+  };
+
+  const handleSaveAllCollege = async () => {
+    if (!selectedClassId || !selectedSequenceId) return;
     setError(null);
     setSuccessMessage(null);
 
-    // Vérifier la validité de toutes les notes saisies
-    for (const s of students) {
-      const score = gradesMap[s.id];
-      if (score !== undefined && !isNaN(score) && (score < 0 || score > 20)) {
-        setError(`La note de ${s.last_name} ${s.first_name} (${score}) doit être comprise entre 0 et 20.`);
-        return;
+    if (!hasPendingChanges) {
+      setSuccessMessage("Toutes les notes et compétences sont déjà à jour.");
+      setTimeout(() => setSuccessMessage(null), 3000);
+      return;
+    }
+
+    // Valider toutes les notes modifiées
+    const toUpsert: UpsertGradeInput[] = [];
+    const toDelete: { studentId: string; subjectId: string }[] = [];
+
+    for (const change of pendingGradeChanges) {
+      const trimmed = change.newStr.trim();
+      if (trimmed === "") {
+        if (change.oldStr.trim() !== "") {
+          toDelete.push({ studentId: change.studentId, subjectId: change.subjectId });
+        }
+      } else {
+        const val = Number(trimmed.replace(",", "."));
+        if (isNaN(val) || val < 0 || val > 20) {
+          const st = students.find((s) => s.id === change.studentId);
+          const sub = classSubjects.find((sb) => sb.id === change.subjectId);
+          setError(
+            `Note invalide pour ${st?.last_name || ""} ${st?.first_name || ""} en ${sub?.name || "Matière"} ("${change.newStr}"). La note doit être entre 0 et 20.`
+          );
+          return;
+        }
+        toUpsert.push({
+          student_id: change.studentId,
+          subject_id: change.subjectId,
+          sequence_id: selectedSequenceId,
+          score: val,
+        });
       }
     }
-
-    if (unassignedStudents.length > 0) {
-      setUnassignedList(unassignedStudents);
-    } else {
-      setUnassignedList([]);
-    }
-    setShowConfirmModal(true);
-  };
-
-  const executeSaveGrades = async () => {
-    if (!selectedClassId || !selectedSubjectId || !selectedSequenceId) return;
 
     try {
       setSubmitting(true);
-      setError(null);
-      setShowConfirmModal(false);
 
-      const targetChanges = pendingChanges.length > 0
-        ? pendingChanges
-        : students.map((s) => ({ studentId: s.id, oldScore: initialGradesMap[s.id], newScore: gradesMap[s.id] }));
+      // 1. Enregistrement groupé des notes modifiées
+      if (toUpsert.length > 0) {
+        await upsertGradesBatch(toUpsert);
+      }
 
-      for (const change of targetChanges) {
-        const studentId = change.studentId;
-        const newScore = gradesMap[studentId];
+      // 2. Suppression des notes vidées
+      for (const del of toDelete) {
+        await deleteGradeByCriteria(del.studentId, del.subjectId, selectedSequenceId);
+      }
 
-        if (newScore === undefined || isNaN(newScore)) {
-          if (change.oldScore !== undefined) {
-            await deleteGradeByCriteria(studentId, selectedSubjectId, selectedSequenceId);
-          }
+      // 3. Enregistrement des compétences évaluées modifiées
+      for (const comp of pendingCompetencyChanges) {
+        if (comp.newDesc === "") {
+          await deleteSequenceCompetency(selectedClassId, comp.subjectId, selectedSequenceId);
         } else {
-          await upsertGrade({
-            student_id: studentId,
-            subject_id: selectedSubjectId,
-            sequence_id: selectedSequenceId,
-            score: newScore,
-          });
+          await upsertSequenceCompetency(
+            selectedClassId,
+            comp.subjectId,
+            selectedSequenceId,
+            comp.newDesc,
+            currentUserId || undefined
+          );
         }
       }
 
-      setInitialGradesMap({ ...gradesMap });
-
-      const newSaved: Record<string, boolean> = {};
-      targetChanges.forEach((c) => {
-        newSaved[c.studentId] = true;
+      // 4. Synchroniser l'état initial avec les valeurs enregistrées
+      const normalizedMatrix: CollegeGradesMatrix = {};
+      students.forEach((s) => {
+        normalizedMatrix[s.id] = { ...(gradesMatrix[s.id] || {}) };
       });
-      setSavedStatusMap(newSaved);
-      setTimeout(() => {
-        setSavedStatusMap({});
-      }, 3500);
+      toUpsert.forEach((item) => {
+        if (!normalizedMatrix[item.student_id]) normalizedMatrix[item.student_id] = {};
+        normalizedMatrix[item.student_id][item.subject_id] = String(item.score);
+      });
+      toDelete.forEach((item) => {
+        if (normalizedMatrix[item.studentId]) {
+          delete normalizedMatrix[item.studentId][item.subjectId];
+        }
+      });
 
-      setSuccessMessage("Notes enregistrées et confirmées avec succès !");
+      const clonedInitial: CollegeGradesMatrix = {};
+      Object.keys(normalizedMatrix).forEach((sid) => {
+        clonedInitial[sid] = { ...normalizedMatrix[sid] };
+      });
+      setGradesMatrix(normalizedMatrix);
+      setInitialGradesMatrix(clonedInitial);
+
+      const newSavedCells: Record<string, boolean> = {};
+      pendingGradeChanges.forEach((c) => {
+        newSavedCells[`${c.studentId}_${c.subjectId}`] = true;
+      });
+      setSavedCellsMap(newSavedCells);
+
+      const nextComps: Record<string, string> = {};
+      classSubjects.forEach((sub) => {
+        const val = (competenciesMap[sub.id] ?? "").trim();
+        if (val) nextComps[sub.id] = val;
+      });
+      setCompetenciesMap(nextComps);
+      setInitialCompetenciesMap({ ...nextComps });
+
+      const newSavedComps: Record<string, boolean> = {};
+      pendingCompetencyChanges.forEach((c) => {
+        newSavedComps[c.subjectId] = true;
+      });
+      setSavedCompetenciesMap(newSavedComps);
+
+      setTimeout(() => {
+        setSavedCellsMap({});
+        setSavedCompetenciesMap({});
+      }, 3000);
+
+      setSuccessMessage("Notes et compétences enregistrées avec succès !");
       setTimeout(() => {
         setSuccessMessage(null);
       }, 5000);
     } catch (err: any) {
-      console.error("Erreur enregistrement notes direction:", err);
-      setError(err.message || "Erreur lors de l'enregistrement des notes.");
+      console.error("Erreur enregistrement notes/compétences direction:", err);
+      setError(err.message || "Erreur lors de l'enregistrement.");
     } finally {
       setSubmitting(false);
     }
@@ -521,9 +718,9 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
   }
 
   return (
-    <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6">
-      {/* En-tête */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-line pb-4">
+    <div className="p-4 sm:p-6 max-w-[1600px] mx-auto space-y-5">
+      {/* En-tête + Bouton Enregistrer en haut */}
+      <div className="sticky top-0 z-30 -mx-4 sm:-mx-6 px-4 sm:px-6 py-3 bg-paper/95 backdrop-blur-md border-b border-line flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl sm:text-2xl font-display font-bold text-ink">
@@ -541,16 +738,54 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
           <p className="text-xs sm:text-sm text-slate mt-0.5">
             {isPrimaryClass
               ? "Saisie des évaluations APC par domaine et sous-évaluation pour les classes du primaire"
-              : "Saisie et modification souveraine sur l'ensemble des classes et matières de l'établissement"}
+              : "Bordereau interactif : modifiez directement toutes les matières et les compétences évaluées"}
           </p>
         </div>
 
-        {!isPrimaryClass && isLockedSequence && (
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-amber-50 border border-fanion-gold/40 text-amber-900 text-xs font-medium">
-            <svg className="w-4 h-4 text-fanion-gold" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
-            </svg>
-            <span>Séquence verrouillée aux enseignants — Modification autorisée pour la Direction</span>
+        {!isPrimaryClass && (
+          <div className="flex items-center gap-3 flex-wrap justify-end">
+            {isLockedSequence && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded bg-amber-50 border border-fanion-gold/40 text-amber-900 text-xs font-medium">
+                <svg className="w-3.5 h-3.5 text-fanion-gold" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+                </svg>
+                <span className="hidden md:inline">Séquence verrouillée aux enseignants</span>
+              </div>
+            )}
+
+            {hasPendingChanges && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-100 text-amber-900 text-xs font-bold">
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
+                {totalPendingCount} modification{totalPendingCount > 1 ? "s" : ""}
+              </span>
+            )}
+
+            <button
+              type="button"
+              id="btn-save-admin-grades-top"
+              disabled={submitting || loadingGrades || students.length === 0}
+              onClick={handleSaveAllCollege}
+              className={`px-5 py-2.5 rounded text-xs sm:text-sm font-bold shadow-sm transition-all flex items-center justify-center gap-2 ${
+                hasPendingChanges
+                  ? "bg-fanion-green hover:bg-emerald-700 text-white cursor-pointer ring-2 ring-emerald-500/30"
+                  : "bg-ink hover:bg-opacity-90 text-white cursor-pointer"
+              } disabled:opacity-50 disabled:cursor-not-allowed`}
+            >
+              {submitting ? (
+                <>
+                  <svg className="w-4 h-4 animate-spin text-white" fill="none" viewBox="0 0 24 24">
+                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
+                  </svg>
+                  <span>Enregistrement...</span>
+                </>
+              ) : (
+                <>
+                  <SaveIcon className="w-4 h-4 text-white" />
+                  <span>Enregistrer</span>
+                </>
+              )}
+            </button>
           </div>
         )}
       </div>
@@ -563,14 +798,14 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
       )}
 
       {successMessage && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 text-fanion-green text-xs sm:text-sm rounded font-medium flex items-center gap-2 animate-in fade-in">
+        <div className="p-3 bg-emerald-50 border border-emerald-200 text-fanion-green text-xs sm:text-sm rounded font-medium flex items-center gap-2">
           <CheckCircleIcon className="w-4 h-4 text-fanion-green flex-shrink-0" />
           <span>{successMessage}</span>
         </div>
       )}
 
-      {/* ── Barre de Sélection ─────────────────────────────────────────────────── */}
-      <div className={`grid grid-cols-1 gap-4 bg-white border border-line rounded p-4 shadow-sm ${isPrimaryClass ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+      {/* ── Barre de Sélection (Classe + Séquence/Mois) ────────────────────────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-white border border-line rounded p-4 shadow-sm">
         {/* Classe */}
         <div>
           <label className="block text-xs font-semibold text-slate uppercase mb-1">Classe</label>
@@ -610,51 +845,76 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
             )}
           </div>
         ) : (
-          /* Collège : Matière + Séquence */
-          <>
-            <div>
-              <label className="block text-xs font-semibold text-slate uppercase mb-1">Matière</label>
-              {subjects.length === 0 ? (
-                <div className="text-xs text-signal-red italic p-2 border border-dashed border-line rounded">
-                  Aucune matière pour cette division.
-                </div>
-              ) : (
-                <select
-                  value={selectedSubjectId}
-                  onChange={(e) => setSelectedSubjectId(e.target.value)}
-                  className="w-full px-3 py-2 border border-line rounded focus:outline-none focus:ring-1 focus:ring-ink bg-paper text-sm font-medium"
-                >
-                  {subjects.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-slate uppercase mb-1">Séquence</label>
-              <select
-                value={selectedSequenceId}
-                onChange={(e) => setSelectedSequenceId(e.target.value)}
-                className="w-full px-3 py-2 border border-line rounded focus:outline-none focus:ring-1 focus:ring-ink bg-paper text-sm font-medium"
-              >
-                {sequences.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.label} {s.is_locked ? "(Verrouillée)" : ""}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </>
+          /* Collège : Séquence uniquement (toutes les matières s'affichent en bordereau) */
+          <div>
+            <label className="block text-xs font-semibold text-slate uppercase mb-1">Séquence</label>
+            <select
+              value={selectedSequenceId}
+              onChange={(e) => handleSequenceChange(e.target.value)}
+              className="w-full px-3 py-2 border border-line rounded focus:outline-none focus:ring-1 focus:ring-ink bg-paper text-sm font-medium"
+            >
+              {sequences.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.label} {s.is_locked ? "(Verrouillée)" : ""}
+                </option>
+              ))}
+            </select>
+          </div>
         )}
       </div>
 
-      {/* ── Corps : Notes ──────────────────────────────────────────────────────── */}
+      {/* ── Onglets Collège : Bordereau des notes vs Compétences évaluées ──────── */}
+      {!isPrimaryClass && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex p-1 bg-white border border-line rounded shadow-sm">
+            <button
+              type="button"
+              id="tab-admin-grades-matrix"
+              onClick={() => setActiveCollegeTab("grades")}
+              className={`px-4 py-2 rounded text-xs sm:text-sm font-semibold transition flex items-center gap-2 ${
+                activeCollegeTab === "grades"
+                  ? "bg-ink text-white"
+                  : "text-slate hover:text-ink hover:bg-paper"
+              }`}
+            >
+              <span>Bordereau de notes ({classSubjects.length} matières)</span>
+              {pendingGradeChanges.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400 text-ink">
+                  {pendingGradeChanges.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              id="tab-admin-competencies"
+              onClick={() => setActiveCollegeTab("competencies")}
+              className={`px-4 py-2 rounded text-xs sm:text-sm font-semibold transition flex items-center gap-2 ${
+                activeCollegeTab === "competencies"
+                  ? "bg-ink text-white"
+                  : "text-slate hover:text-ink hover:bg-paper"
+              }`}
+            >
+              <span>Compétences évaluées ({filledCompetenciesCount}/{classSubjects.length})</span>
+              {pendingCompetencyChanges.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-400 text-ink">
+                  {pendingCompetencyChanges.length}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <span className="text-[11px] text-slate">
+            Astuce : cliquez sur une note (ex : 0) et saisissez directement la nouvelle note, puis cliquez sur <strong>Enregistrer</strong> en haut.
+          </span>
+        </div>
+      )}
+
+      {/* ── Corps : Notes ou Compétences ──────────────────────────────────────── */}
       {loadingGrades ? (
         <div className="py-8 text-center text-slate text-xs sm:text-sm">
-          Chargement des élèves et des notes...
+          Chargement des élèves, des notes et des compétences...
         </div>
-      ) : students.length === 0 ? (
+      ) : students.length === 0 && (!isPrimaryClass && activeCollegeTab === "grades" || isPrimaryClass) ? (
         <div className="p-8 text-center bg-white border border-line rounded text-slate text-sm">
           Aucun élève actif trouvé dans cette classe.
         </div>
@@ -741,6 +1001,7 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
                                         max={maxScore}
                                         inputMode="decimal"
                                         value={score !== undefined ? score : ""}
+                                        onFocus={(e) => e.currentTarget.select()}
                                         onChange={(e) => handlePrimaryScoreChange(student.id, sub.id, e.target.value)}
                                         onBlur={() => handlePrimaryScoreBlur(student.id, sub.id)}
                                         placeholder={`/${maxScore}`}
@@ -788,248 +1049,244 @@ export const AdminGradesPage: React.FC<AdminGradesPageProps> = () => {
             })
           )}
         </div>
-      ) : (
-        /* ─── COLLÈGE : Liste élèves avec note par matière/séquence ────────── */
+      ) : activeCollegeTab === "competencies" ? (
+        /* ─── COLLÈGE : Espace dédié aux Compétences Évaluées par Matière ──── */
         <div className="bg-white border border-line rounded shadow-sm overflow-hidden">
-          <div className="p-4 border-b border-line bg-paper/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="p-4 border-b border-line bg-paper/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
-              <span className="text-xs font-bold text-slate uppercase tracking-wider">
-                {students.length} Élève(s) — Saisie &amp; Modification des notes
-              </span>
-              <p className="text-[11px] text-slate mt-0.5">
-                Entrez ou modifiez les notes (/20), puis utilisez le bouton de confirmation ci-dessous pour valider.
+              <h2 className="text-sm font-bold text-ink uppercase tracking-wide">
+                Compétences évaluées par matière — {currentSequence?.label || "Séquence"}
+              </h2>
+              <p className="text-xs text-slate mt-0.5">
+                Remplissez ou modifiez directement la compétence évaluée de chaque matière. Ces descriptions apparaissent sur les bulletins.
               </p>
             </div>
-            {hasPendingChanges && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-100 text-amber-800 text-xs font-bold self-start sm:self-auto">
-                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>
-                {pendingChanges.length} modification{pendingChanges.length > 1 ? "s" : ""} à confirmer
-              </span>
-            )}
+            <span className="text-xs font-mono font-semibold text-slate">
+              {filledCompetenciesCount}/{classSubjects.length} renseignée(s)
+            </span>
           </div>
 
-          <div className="divide-y divide-line">
-            {students.map((student, idx) => {
-              const score = gradesMap[student.id];
-              const initialScore = initialGradesMap[student.id];
-              const isDirty = score !== initialScore;
-              const isSaved = savedStatusMap[student.id];
-              const letterGrade = score !== undefined && !isNaN(score) ? getSubjectLetterGrade(score) : null;
+          {classSubjects.length === 0 ? (
+            <div className="p-8 text-center text-slate text-sm">
+              Aucune matière configurée pour cette classe. Configurez d'abord les coefficients.
+            </div>
+          ) : (
+            <div className="divide-y divide-line">
+              {classSubjects.map((sub, idx) => {
+                const desc = competenciesMap[sub.id] ?? "";
+                const initialDesc = initialCompetenciesMap[sub.id] ?? "";
+                const isDirty = desc.trim() !== initialDesc.trim();
+                const isSaved = !!savedCompetenciesMap[sub.id];
+                const teacherName = getTeacherForSubject(sub.id);
 
-              return (
-                <div
-                  key={student.id}
-                  className={`p-3 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition-colors ${
-                    isDirty ? "bg-amber-50/40" : "hover:bg-paper/30"
-                  }`}
-                >
-                  <div className="flex items-center gap-3">
-                    <span className="font-mono text-xs font-bold text-slate w-6">
-                      #{idx + 1}
-                    </span>
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h4 className="text-sm font-semibold text-ink leading-tight">
-                          {student.last_name} {student.first_name}
-                        </h4>
-                        {isDirty && (
-                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-200 text-amber-900">
-                            Modifié
+                return (
+                  <div
+                    key={sub.id}
+                    className={`p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-start transition-colors ${
+                      isDirty ? "bg-amber-50/40" : isSaved ? "bg-emerald-50/30" : "hover:bg-paper/30"
+                    }`}
+                  >
+                    <div className="lg:col-span-4 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-xs font-bold text-slate">#{idx + 1}</span>
+                        {sub.groupLabel && (
+                          <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-slate/10 text-ink">
+                            Gr. {sub.groupLabel}
                           </span>
                         )}
+                        <h3 className="text-sm font-bold text-ink">{sub.name}</h3>
+                        <span className="text-[11px] font-mono text-slate">(Coef {sub.coefficient})</span>
                       </div>
-                      <p className="text-[11px] text-slate font-mono mt-0.5">
-                        Matricule: {student.matricule || "—"}
+                      <p className="text-xs text-slate">
+                        Enseignant : <span className="font-medium text-ink">{teacherName}</span>
                       </p>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center gap-3 justify-end self-end sm:self-center">
-                    {letterGrade && (
-                      <span className="text-xs font-bold px-2 py-1 rounded bg-slate/10 text-ink">
-                        Lettre : {letterGrade}
-                      </span>
-                    )}
-
-                    <span className="text-[11px] w-24 text-right font-medium">
-                      {isSaved && (
-                        <span className="text-fanion-green font-bold inline-flex items-center gap-1">
-                          <CheckIcon className="w-3.5 h-3.5" /> Enregistré
+                      {isDirty && (
+                        <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-200 text-amber-900">
+                          Modifié
                         </span>
                       )}
-                      {!isSaved && score === undefined && (
-                        <span className="text-slate/60 text-[10px] italic">Non classé</span>
+                      {isSaved && !isDirty && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-fanion-green">
+                          <CheckIcon className="w-3.5 h-3.5" /> Enregistrée
+                        </span>
                       )}
-                    </span>
+                    </div>
 
-                    <div className="relative flex items-center">
-                      <input
-                        type="number"
-                        step="0.25"
-                        min="0"
-                        max="20"
-                        inputMode="decimal"
-                        value={score !== undefined ? score : ""}
-                        onChange={(e) => handleScoreChange(student.id, e.target.value)}
-                        onBlur={() => handleScoreBlur(student.id)}
-                        placeholder="/ 20"
-                        className={`w-24 px-3 py-2 border rounded text-right font-mono font-bold text-sm bg-paper focus:outline-none focus:ring-1 ${
+                    <div className="lg:col-span-8">
+                      <textarea
+                        rows={2}
+                        maxLength={300}
+                        value={desc}
+                        onChange={(e) => handleCompetencyChange(sub.id, e.target.value)}
+                        placeholder="Ex : Résoudre des problèmes de proportionnalité et justifier les étapes de calcul"
+                        className={`w-full px-3 py-2 border rounded text-sm bg-paper focus:outline-none focus:ring-1 resize-none leading-snug ${
                           isDirty
                             ? "border-amber-400 focus:ring-amber-500 bg-amber-50/30"
+                            : isSaved
+                            ? "border-emerald-400 focus:ring-emerald-500"
                             : "border-line focus:ring-ink"
                         }`}
                       />
-                      <span className="ml-1 text-xs text-slate font-mono font-semibold">/20</span>
+                      <div className="flex items-center justify-between mt-1">
+                        <span className="text-[10px] text-slate/70">
+                          Laissez vide pour utiliser la mention par défaut sur le bulletin.
+                        </span>
+                        <span className="text-[10px] font-mono text-slate/70">{desc.length}/300</span>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {/* Barre d'action et bouton de confirmation en bas */}
-          <div className="sticky bottom-0 z-20 bg-white/95 backdrop-blur-md border-t border-line p-3 sm:p-4 shadow-[0_-4px_12px_rgba(0,0,0,0.06)] flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="text-xs text-slate w-full sm:w-auto text-center sm:text-left space-y-0.5">
-              {unassignedStudents.length > 0 ? (
-                <div className="text-amber-800 font-medium flex items-center justify-center sm:justify-start gap-1.5">
-                  <AlertTriangleIcon className="w-4 h-4 text-amber-600 flex-shrink-0" />
-                  <span>
-                    Notes renseignées : <strong>{gradedStudentsCount}/{totalStudentsCount}</strong> ({unassignedStudents.length} sans note &rarr; non classé{unassignedStudents.length > 1 ? "s" : ""})
-                  </span>
-                </div>
-              ) : (
-                <div className="text-fanion-green font-medium flex items-center justify-center sm:justify-start gap-1.5">
-                  <CheckCircleIcon className="w-4 h-4 text-fanion-green flex-shrink-0" />
-                  <span>Tous les élèves ont une note ({gradedStudentsCount}/{totalStudentsCount})</span>
-                </div>
-              )}
-              {hasPendingChanges ? (
-                <div className="text-[11px] text-amber-900 font-semibold">
-                  ⚠️ {pendingChanges.length} modification{pendingChanges.length > 1 ? "s" : ""} en attente de confirmation
-                </div>
-              ) : (
-                <div className="text-[11px] text-slate">
-                  Toutes les notes actuelles sont synchronisées avec la base de données.
-                </div>
-              )}
+                );
+              })}
             </div>
-
-            <button
-              type="button"
-              id="btn-confirm-admin-grades"
-              disabled={submitting || totalStudentsCount === 0}
-              onClick={handleStartSave}
-              className={`w-full sm:w-auto px-5 py-2.5 rounded text-xs sm:text-sm font-bold shadow-sm transition-all flex items-center justify-center gap-2 ${
-                totalStudentsCount > 0
-                  ? "bg-fanion-green hover:bg-emerald-700 text-white cursor-pointer active:scale-98"
-                  : "bg-slate/20 text-slate/60 cursor-not-allowed"
-              }`}
-            >
-              {submitting ? (
-                <>
-                  <svg className="w-4 h-4 animate-spin text-white" fill="none" viewBox="0 0 24 24">
-                    <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-                    <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8z" />
-                  </svg>
-                  <span>Enregistrement en cours...</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircleIcon className="w-4 h-4 text-white" />
-                  <span>
-                    {hasPendingChanges ? "Confirmer les modifications" : "Valider / Enregistrer les notes"}
-                  </span>
-                </>
-              )}
-            </button>
-          </div>
+          )}
         </div>
-      )}
-
-      {/* ── Modale de confirmation avant enregistrement ────────────────────── */}
-      {showConfirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/50 backdrop-blur-sm p-4">
-          <div className="bg-white rounded-lg shadow-xl max-w-lg w-full p-5 sm:p-6 space-y-4 border border-line animate-in fade-in zoom-in-95 duration-150">
-            <div className="flex items-center gap-3">
-              <div className={`w-10 h-10 rounded-full flex items-center justify-center flex-shrink-0 ${
-                unassignedList.length > 0 ? "bg-amber-100 text-amber-700" : "bg-emerald-100 text-emerald-700"
-              }`}>
-                {unassignedList.length > 0 ? (
-                  <AlertTriangleIcon className="w-5 h-5 text-amber-700" />
-                ) : (
-                  <CheckCircleIcon className="w-5 h-5 text-emerald-700" />
-                )}
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-ink">
-                  {unassignedList.length > 0
-                    ? "Confirmation des élèves sans note"
-                    : "Confirmer l'enregistrement des notes"}
-                </h3>
-                <p className="text-xs text-slate">
-                  {classes.find((c) => c.id === selectedClassId)?.name} &bull;{" "}
-                  {subjects.find((s) => s.id === selectedSubjectId)?.name} &bull;{" "}
-                  {sequences.find((s) => s.id === selectedSequenceId)?.label}
-                </p>
-              </div>
+      ) : (
+        /* ─── COLLÈGE : Bordereau de Saisie Matriciel (Toutes Matières à la fois) ─── */
+        <div className="bg-white border border-line rounded shadow-sm overflow-hidden">
+          <div className="p-3 sm:p-4 border-b border-line bg-paper/50 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <span className="text-xs font-bold text-slate uppercase tracking-wider">
+                {students.length} Élève(s) &bull; {classSubjects.length} Matière(s) — Bordereau de saisie directe
+              </span>
+              <p className="text-[11px] text-slate mt-0.5">
+                Toutes les matières sont modifiables directement dans le tableau. Utilisez les flèches Haut/Bas ou Entrée pour naviguer entre les élèves.
+              </p>
             </div>
-
-            {unassignedList.length > 0 ? (
-              <div className="bg-amber-50 border border-amber-200 rounded p-3 text-xs text-amber-900 space-y-2">
-                <p className="font-semibold">
-                  Attention : Les élèves suivants n'ont pas de note et seront considérés comme <u>NON CLASSÉS</u> pour cette matière :
-                </p>
-                <div className="max-h-36 overflow-y-auto divide-y divide-amber-200/60 bg-white/80 rounded border border-amber-200">
-                  {unassignedList.map((st, i) => (
-                    <div key={st.id} className="px-3 py-1.5 flex items-center justify-between text-xs">
-                      <span className="font-medium text-ink">
-                        #{i + 1} {st.last_name} {st.first_name}
-                      </span>
-                      <span className="font-mono text-[10px] text-slate">{st.matricule || "—"}</span>
-                    </div>
-                  ))}
-                </div>
-                <p className="text-[11px] text-amber-800">
-                  Ces élèves ne seront pas pris en compte dans le calcul du rang de cette matière ni dans le nombre d'élèves ayant composé.
-                </p>
-              </div>
-            ) : (
-              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded text-xs text-emerald-900">
-                <p>
-                  Tous les <strong>{totalStudentsCount}</strong> élèves de la classe ont une note renseignée.
-                </p>
-                {hasPendingChanges && (
-                  <p className="mt-1 text-[11px] text-slate">
-                    {pendingChanges.length} modification{pendingChanges.length > 1 ? "s" : ""} prête{pendingChanges.length > 1 ? "s" : ""} à être enregistrée{pendingChanges.length > 1 ? "s" : ""}.
-                  </p>
-                )}
-              </div>
-            )}
-
-            <p className="text-xs text-slate leading-relaxed">
-              Confirmez-vous l'enregistrement et l'application immédiate de ces notes pour cette classe et matière ?
-            </p>
-
-            <div className="flex items-center justify-end gap-3 pt-2">
-              <button
-                type="button"
-                onClick={() => setShowConfirmModal(false)}
-                disabled={submitting}
-                className="px-4 py-2 border border-line rounded text-xs font-semibold text-slate hover:bg-paper transition"
-              >
-                Annuler
-              </button>
-              <button
-                type="button"
-                id="btn-modal-confirm-save"
-                onClick={executeSaveGrades}
-                disabled={submitting}
-                className="px-4 py-2 bg-fanion-green hover:bg-emerald-700 text-white rounded text-xs font-bold transition shadow-sm flex items-center gap-1.5"
-              >
-                {submitting ? "Enregistrement..." : (unassignedList.length > 0 ? "Oui, valider avec ces non-classés" : "Oui, enregistrer les notes")}
-              </button>
+            <div className="flex items-center gap-3 text-[11px] text-slate">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-sm bg-amber-200 border border-amber-400 inline-block"></span>
+                Modifié
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-sm bg-emerald-100 border border-emerald-400 inline-block"></span>
+                Enregistré
+              </span>
             </div>
           </div>
+
+          {classSubjects.length === 0 ? (
+            <div className="p-8 text-center text-slate text-sm">
+              Aucune matière configurée pour cette classe. Veuillez d'abord configurer les coefficients de la classe.
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[72vh] overflow-y-auto">
+              <table className="w-full text-left border-collapse">
+                <thead className="sticky top-0 z-20 bg-paper shadow-[0_1px_0_0_rgba(0,0,0,0.08)]">
+                  <tr className="border-b border-line text-[11px] font-bold text-slate uppercase tracking-wider">
+                    <th className="sticky left-0 z-30 bg-paper px-2.5 py-2.5 w-10 text-center border-r border-line/60">
+                      N°
+                    </th>
+                    <th className="sticky left-10 z-30 bg-paper px-3 py-2.5 min-w-[180px] max-w-[220px] border-r border-line shadow-[2px_0_4px_rgba(0,0,0,0.04)]">
+                      Élève
+                    </th>
+                    {classSubjects.map((sub) => {
+                      const hasComp = (competenciesMap[sub.id] ?? "").trim().length > 0;
+                      const teacherName = getTeacherForSubject(sub.id);
+                      return (
+                        <th
+                          key={sub.id}
+                          title={`${sub.name} (Coef ${sub.coefficient}) — Enseignant : ${teacherName}`}
+                          className="px-2 py-2 text-center min-w-[84px] border-r border-line/40 align-bottom"
+                        >
+                          <div className="text-[11px] font-bold text-ink leading-tight line-clamp-2">
+                            {sub.name}
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-center gap-1 text-[10px] font-mono font-normal text-slate">
+                            <span>C.{sub.coefficient}</span>
+                            <span
+                              title={hasComp ? "Compétence évaluée renseignée" : "Compétence non renseignée"}
+                              className={`w-1.5 h-1.5 rounded-full inline-block ${
+                                hasComp ? "bg-emerald-500" : "bg-slate/30"
+                              }`}
+                            />
+                          </div>
+                        </th>
+                      );
+                    })}
+                    <th className="px-3 py-2.5 text-center min-w-[76px] bg-slate/5 text-ink">
+                      Moy.
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line/60 text-sm">
+                  {students.map((student, rowIdx) => {
+                    const liveAvg = computeStudentLiveAverage(student.id);
+                    const avgNum = liveAvg !== "NC" ? parseFloat(liveAvg) : null;
+
+                    return (
+                      <tr key={student.id} className="hover:bg-paper/40 transition-colors">
+                        <td className="sticky left-0 z-10 bg-white px-2.5 py-2 text-center text-xs font-mono text-slate border-r border-line/60">
+                          {rowIdx + 1}
+                        </td>
+                        <td className="sticky left-10 z-10 bg-white px-3 py-2 border-r border-line shadow-[2px_0_4px_rgba(0,0,0,0.04)]">
+                          <div className="font-semibold text-xs sm:text-sm text-ink leading-tight truncate max-w-[200px]">
+                            {student.last_name} {student.first_name}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate">{student.matricule || "—"}</div>
+                        </td>
+
+                        {classSubjects.map((sub, colIdx) => {
+                          const rawVal = gradesMatrix[student.id]?.[sub.id] ?? "";
+                          const initialVal = initialGradesMatrix[student.id]?.[sub.id] ?? "";
+                          const isDirty = normalizeCellChange(initialVal, rawVal);
+                          const cellKey = `${student.id}_${sub.id}`;
+                          const isSaved = !!savedCellsMap[cellKey] && !isDirty;
+
+                          const trimmed = rawVal.trim();
+                          const parsed = trimmed !== "" ? Number(trimmed.replace(",", ".")) : null;
+                          const isInvalid = parsed !== null && (isNaN(parsed) || parsed < 0 || parsed > 20);
+
+                          return (
+                            <td key={sub.id} className="px-1.5 py-1.5 text-center border-r border-line/30">
+                              <input
+                                type="number"
+                                step="0.25"
+                                min="0"
+                                max="20"
+                                inputMode="decimal"
+                                data-grade-row={rowIdx}
+                                data-grade-col={colIdx}
+                                value={rawVal}
+                                onFocus={(e) => e.currentTarget.select()}
+                                onChange={(e) => handleCellScoreChange(student.id, sub.id, e.target.value)}
+                                onKeyDown={(e) => handleCellKeyDown(e, rowIdx, colIdx)}
+                                placeholder="—"
+                                className={`w-16 sm:w-[70px] px-1.5 py-1.5 border rounded text-center font-mono font-bold text-xs focus:outline-none focus:ring-1 transition ${
+                                  isInvalid
+                                    ? "border-red-500 bg-red-50 text-red-700 focus:ring-red-500"
+                                    : isDirty
+                                    ? "border-amber-400 bg-amber-50/70 text-amber-950 focus:ring-amber-500"
+                                    : isSaved
+                                    ? "border-emerald-400 bg-emerald-50/50 text-emerald-900 focus:ring-emerald-500"
+                                    : "border-line bg-paper text-ink focus:ring-ink"
+                                }`}
+                              />
+                            </td>
+                          );
+                        })}
+
+                        <td className="px-2.5 py-1.5 text-center bg-slate/5">
+                          <span
+                            className={`inline-block px-2 py-1 rounded font-mono font-bold text-xs ${
+                              avgNum === null
+                                ? "text-slate/60"
+                                : avgNum >= 15
+                                ? "bg-emerald-50 text-emerald-700"
+                                : avgNum >= 10
+                                ? "bg-blue-50 text-blue-700"
+                                : "bg-red-50 text-red-700"
+                            }`}
+                          >
+                            {liveAvg}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
     </div>

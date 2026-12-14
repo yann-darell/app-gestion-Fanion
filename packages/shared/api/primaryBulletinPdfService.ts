@@ -1,5 +1,6 @@
 import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
 import { supabase } from "./supabaseClient";
+import { deduplicatePrimarySubEvaluations } from "./grades";
 import { LOGO_PRIMAIRE_BASE64 } from "../assets/logoPrimaireBase64";
 import { getSchoolSettings } from "../services/settingsService";
 
@@ -199,7 +200,7 @@ export async function createPrimaryBulletinPdfBuffer(
   // 1. Informations sur l'élève et sa classe
   const { data: student, error: studErr } = await supabase
     .from("students")
-    .select("*, classes(id, name, level, division_id, head_teacher_name)")
+    .select("*, classes(id, name, level, division_id, school_year_id, head_teacher_name)")
     .eq("id", studentId)
     .single();
 
@@ -213,13 +214,27 @@ export async function createPrimaryBulletinPdfBuffer(
   const teacherName: string = student.classes?.head_teacher_name || "—";
 
   // 2. Année scolaire et effectif
-  const { data: schoolYear } = await supabase
-    .from("school_years")
-    .select("label")
-    .eq("is_active", true)
-    .maybeSingle();
-
-  const schoolYearLabel = schoolYear?.label || "2025/2026";
+  let schoolYearLabel = "2026-2027";
+  try {
+    const classSchoolYearId = (student.classes as any)?.school_year_id;
+    if (classSchoolYearId) {
+      const { data: sy } = await supabase
+        .from("school_years")
+        .select("label")
+        .eq("id", classSchoolYearId)
+        .maybeSingle();
+      if (sy?.label) schoolYearLabel = sy.label;
+    } else {
+      const { data: sy } = await supabase
+        .from("school_years")
+        .select("label")
+        .eq("is_active", true)
+        .maybeSingle();
+      if (sy?.label) schoolYearLabel = sy.label;
+    }
+  } catch (e) {
+    console.warn("Année scolaire non chargée:", e);
+  }
 
   const { count: classEffectif } = await supabase
     .from("students")
@@ -230,47 +245,108 @@ export async function createPrimaryBulletinPdfBuffer(
   // 3. Détermination du trimestre et des mois M1, M2, M3
   let termLabel = "TRIMESTRE 1";
   let termId = periodId;
+  let termOrder = 1;
 
   if (periodType === "month") {
     const { data: monthData } = await supabase
       .from("primary_months")
-      .select("label, term_id, terms(label)")
+      .select("label, term_id, terms(label, order_index)")
       .eq("id", periodId)
       .maybeSingle();
 
     if (monthData?.term_id) {
       termId = monthData.term_id;
       termLabel = (monthData as any)?.terms?.label?.toUpperCase() || "TRIMESTRE";
+      termOrder = Number((monthData as any)?.terms?.order_index) || 1;
     }
   } else {
     const { data: termData } = await supabase
       .from("terms")
-      .select("label")
+      .select("label, order_index")
       .eq("id", periodId)
       .maybeSingle();
     if (termData?.label) {
       termLabel = termData.label.toUpperCase();
+      termOrder = Number((termData as any).order_index) || 1;
     }
   }
 
-  // Récupérer les mois du trimestre pour les colonnes M1, M2, M3
+  // Récupérer les mois du trimestre pour les colonnes (ex: Septembre, Octobre, Novembre)
   const { data: termMonthsData } = await supabase
     .from("primary_months")
     .select("id, label, order_index")
     .eq("term_id", termId)
     .order("order_index", { ascending: true });
 
-  const termMonths = termMonthsData || [];
+  let termMonths = termMonthsData || [];
+  if (termMonths.length === 0) {
+    const startIdx = (termOrder - 1) * 3 + 1;
+    const { data: fallbackMonths } = await supabase
+      .from("primary_months")
+      .select("id, label, order_index")
+      .in("order_index", [startIdx, startIdx + 1, startIdx + 2])
+      .order("order_index", { ascending: true });
+    if (fallbackMonths && fallbackMonths.length > 0) {
+      termMonths = fallbackMonths;
+    }
+  }
   const m1Month = termMonths[0];
   const m2Month = termMonths[1];
   const m3Month = termMonths[2];
 
-  // 4. Récupérer les compétences et barèmes depuis la base
-  // Barèmes personnalisés par classe ou par niveau
-  const { data: customScales } = await supabase
-    .from("primary_scales")
-    .select("sub_evaluation_id, max_score, class_id, level")
-    .or(`class_id.eq.${classId},level.eq.${classLevel}`);
+  const defaultMonthLabels =
+    termOrder === 2
+      ? ["Décembre", "Janvier", "Février"]
+      : termOrder === 3
+      ? ["Mars", "Avril", "Mai"]
+      : ["Septembre", "Octobre", "Novembre"];
+
+  const m1Label = m1Month?.label || defaultMonthLabels[0];
+  const m2Label = m2Month?.label || defaultMonthLabels[1];
+  const m3Label = m3Month?.label || defaultMonthLabels[2];
+  const termShortCode = `T${termOrder}`;
+
+  // 4. Récupérer les domaines, sous-évaluations et barèmes depuis la base
+  const [{ data: dbDomains }, { data: dbSubEvals }, { data: customScales }] = await Promise.all([
+    supabase.from("primary_domains").select("id, code, order_index"),
+    supabase.from("primary_sub_evaluations").select("id, domain_id, label, order_index").order("order_index", { ascending: true }),
+    supabase
+      .from("primary_scales")
+      .select("sub_evaluation_id, max_score, class_id, level")
+      .or(`class_id.eq.${classId},level.eq.${classLevel}`),
+  ]);
+
+  const cleanedDbSubEvals = deduplicatePrimarySubEvaluations(dbSubEvals || []);
+
+  const domainIdByCode: Record<string, string> = {};
+  const domainIdByOrder: Record<number, string> = {};
+  (dbDomains || []).forEach((d: any) => {
+    if (d.code) domainIdByCode[d.code.trim().toUpperCase()] = d.id;
+    if (typeof d.order_index === "number") domainIdByOrder[d.order_index] = d.id;
+  });
+
+  const subEvalIdByDomainAndOrder: Record<string, string> = {};
+  const subEvalIdByDomainAndLabel: Record<string, string> = {};
+  cleanedDbSubEvals.forEach((s: any) => {
+    subEvalIdByDomainAndOrder[`${s.domain_id}_${s.order_index}`] = s.id;
+    const norm = (s.label || "").replace(/^\d+\s*:\s*/, "").trim().toLowerCase();
+    if (norm) {
+      subEvalIdByDomainAndLabel[`${s.domain_id}_${norm}`] = s.id;
+    }
+  });
+
+  const resolveSubEvalId = (comp: CompetenceConfig, crit: CriterionConfig): string => {
+    if (crit.subCode) return crit.subCode;
+    const rawCode = comp.code.replace(/^COMPÉTENCES?\s+/i, "").trim().toUpperCase();
+    const domId = domainIdByCode[rawCode] || domainIdByOrder[comp.order];
+    if (!domId) return "";
+    const normCrit = (crit.label || "").replace(/^\d+\s*:\s*/, "").trim().toLowerCase();
+    return (
+      subEvalIdByDomainAndLabel[`${domId}_${normCrit}`] ||
+      subEvalIdByDomainAndOrder[`${domId}_${crit.order}`] ||
+      ""
+    );
+  };
 
   const scaleMap: Record<string, number> = {};
   (customScales || []).forEach((sc: any) => {
@@ -518,11 +594,18 @@ export async function createPrimaryBulletinPdfBuffer(
   page.drawLine({ start: { x: colX[2], y: h1Y }, end: { x: colX[8], y: h1Y }, color: borderGray, thickness: 0.6 });
   page.drawLine({ start: { x: colX[9], y: h1Y }, end: { x: colX[11], y: h1Y }, color: borderGray, thickness: 0.6 });
 
-  // Titres ligne 1 : M1, M2, M3, T1
-  page.drawText("M1", { x: colX[2] + 18, y: h1Y + 3, size: 6.5, font: fontBold, color: black });
-  page.drawText("M2", { x: colX[4] + 18, y: h1Y + 3, size: 6.5, font: fontBold, color: black });
-  page.drawText("M3", { x: colX[6] + 18, y: h1Y + 3, size: 6.5, font: fontBold, color: black });
-  page.drawText("T1", { x: colX[9] + 24, y: h1Y + 3, size: 6.5, font: fontBold, color: black });
+  // Titres ligne 1 : Noms des 3 mois (ex: Septembre, Octobre, Novembre) et Trimestre (T1/T2/T3)
+  const drawCenteredColHeader = (text: string, startX: number, blockW: number) => {
+    let sz = 6.2;
+    if (fontBold.widthOfTextAtSize(text, sz) > blockW - 4) sz = 5.5;
+    if (fontBold.widthOfTextAtSize(text, sz) > blockW - 4) sz = 5;
+    const tw = fontBold.widthOfTextAtSize(text, sz);
+    page.drawText(text, { x: startX + (blockW - tw) / 2, y: h1Y + 3, size: sz, font: fontBold, color: black });
+  };
+  drawCenteredColHeader(m1Label, colX[2], w_m1_note + w_m1_cote);
+  drawCenteredColHeader(m2Label, colX[4], w_m2_note + w_m2_cote);
+  drawCenteredColHeader(m3Label, colX[6], w_m3_note + w_m3_cote);
+  drawCenteredColHeader(termShortCode, colX[9], w_t1_note + w_t1_cote);
 
   // Titres ligne 2 :
   page.drawText("ÉVALUATIONS", { x: colX[1] + 6, y: theadBottomY + 3, size: 6, font: fontBold, color: black });
@@ -561,6 +644,7 @@ export async function createPrimaryBulletinPdfBuffer(
   let hasAnyM1 = false;
   let hasAnyM2 = false;
   let hasAnyM3 = false;
+  let hasAnyT1 = false;
   let grandTotalT1 = 0;
   let grandTotalSur = 0;
 
@@ -616,21 +700,22 @@ export async function createPrimaryBulletinPdfBuffer(
 
     // Calculs de somme
     let sumM1 = 0, sumM2 = 0, sumM3 = 0;
-    let hasM1 = false, hasM2 = false, hasM3 = false;
+    let hasM1 = false, hasM2 = false, hasM3 = false, hasT1 = false;
     let sumSur = 0, sumT1 = 0;
 
     for (let i = 0; i < numCrit; i++) {
       const crit = comp.criteria[i];
       const rY = blockTopY - (i + 1) * rowH;
+      const subEvalId = resolveSubEvalId(comp, crit);
 
       // Récupérer barème personnalisé ou défaut
-      const maxScore = scaleMap[crit.subCode || ""] || crit.defaultMax;
+      const maxScore = (subEvalId && scaleMap[subEvalId]) || crit.defaultMax;
       sumSur += maxScore;
 
       // Notes réelles ou nulles
-      const m1Score = getScoreForMonth(crit.subCode || "", m1Month?.id);
-      const m2Score = getScoreForMonth(crit.subCode || "", m2Month?.id);
-      const m3Score = getScoreForMonth(crit.subCode || "", m3Month?.id);
+      const m1Score = getScoreForMonth(subEvalId, m1Month?.id);
+      const m2Score = getScoreForMonth(subEvalId, m2Month?.id);
+      const m3Score = getScoreForMonth(subEvalId, m3Month?.id);
 
       if (m1Score !== null) { sumM1 += m1Score; hasM1 = true; grandTotalM1 += m1Score; hasAnyM1 = true; }
       if (m2Score !== null) { sumM2 += m2Score; hasM2 = true; grandTotalM2 += m2Score; hasAnyM2 = true; }
@@ -642,7 +727,7 @@ export async function createPrimaryBulletinPdfBuffer(
         ? evaluatedMonths.reduce((a, b) => a + b, 0) / evaluatedMonths.length
         : null;
 
-      if (avgT1 !== null) sumT1 += avgT1;
+      if (avgT1 !== null) { sumT1 += avgT1; hasT1 = true; hasAnyT1 = true; }
 
       // Affichage critère
       page.drawText(crit.label, { x: colX[1] + 4, y: rY + 3, size: 6, font: fontRegular, color: black });
@@ -663,7 +748,7 @@ export async function createPrimaryBulletinPdfBuffer(
     const coteM1 = hasM1 ? calcApcCote(sumM1, sumSur) : "—";
     const coteM2 = hasM2 ? calcApcCote(sumM2, sumSur) : "—";
     const coteM3 = hasM3 ? calcApcCote(sumM3, sumSur) : "—";
-    const coteT1 = sumT1 > 0 ? calcApcCote(sumT1, sumSur) : "—";
+    const coteT1 = hasT1 ? calcApcCote(sumT1, sumSur) : "—";
     const acqNiveau = calcApcNiveauAcquisition(coteT1);
 
     grandTotalT1 += sumT1;
@@ -691,12 +776,13 @@ export async function createPrimaryBulletinPdfBuffer(
     page.drawText(hasM2 ? fmtNum(sumM2) : "—", { x: colX[4] + 4, y: totY, size: 6.2, font: fontBold, color: blueNote });
     page.drawText(hasM3 ? fmtNum(sumM3) : "—", { x: colX[6] + 4, y: totY, size: 6.2, font: fontBold, color: blueNote });
     page.drawText(`${sumSur}`, { x: colX[8] + 6, y: totY, size: 6.2, font: fontBold, color: black });
-    page.drawText(sumT1 > 0 ? fmtNum(sumT1) : "—", { x: colX[9] + 6, y: totY, size: 6.2, font: fontBold, color: blueNote });
+    page.drawText(hasT1 ? fmtNum(sumT1) : "—", { x: colX[9] + 6, y: totY, size: 6.2, font: fontBold, color: blueNote });
 
     // 4. COLONNE NIVEAU D'ACQUISITION (Fusionnée sur tout le bloc, transparente)
     page.drawRectangle({ x: colX[11], y: blockBottomY, width: w_acq, height: blockH, borderColor: borderGray, borderWidth: 0.6 });
     const acqCenterY = blockTopY - blockH / 2 - 2;
-    page.drawText(acqNiveau, { x: colX[11] + 10, y: acqCenterY, size: 6.8, font: fontBold, color: black });
+    const acqW = fontBold.widthOfTextAtSize(acqNiveau, 6.5);
+    page.drawText(acqNiveau, { x: colX[11] + Math.max(4, (w_acq - acqW) / 2), y: acqCenterY, size: 6.5, font: fontBold, color: black });
 
     // Séparateurs verticaux
     for (let c = 1; c <= 11; c++) {
@@ -813,13 +899,13 @@ export async function createPrimaryBulletinPdfBuffer(
   const valTotM2 = hasAnyM2 ? fmtNum(grandTotalM2) : "-";
   const valTotM3 = hasAnyM3 ? fmtNum(grandTotalM3) : "-";
   const valTotSur = grandTotalSur > 0 ? `${grandTotalSur}` : "-";
-  const valTotT1 = grandTotalT1 > 0 ? fmtNum(grandTotalT1) : "-";
+  const valTotT1 = hasAnyT1 ? fmtNum(grandTotalT1) : "-";
 
   // Moyennes ramenées sur 20
   const moyM1Num = hasAnyM1 && grandTotalSur > 0 ? (grandTotalM1 / grandTotalSur) * 20 : null;
   const moyM2Num = hasAnyM2 && grandTotalSur > 0 ? (grandTotalM2 / grandTotalSur) * 20 : null;
   const moyM3Num = hasAnyM3 && grandTotalSur > 0 ? (grandTotalM3 / grandTotalSur) * 20 : null;
-  const moyT1Num = grandTotalT1 > 0 && grandTotalSur > 0 ? (grandTotalT1 / grandTotalSur) * 20 : null;
+  const moyT1Num = hasAnyT1 && grandTotalSur > 0 ? (grandTotalT1 / grandTotalSur) * 20 : null;
 
   const valMoyM1 = moyM1Num !== null ? moyM1Num.toFixed(2).replace(".", ",") : "-";
   const valMoyM2 = moyM2Num !== null ? moyM2Num.toFixed(2).replace(".", ",") : "-";
@@ -949,7 +1035,7 @@ export async function createPrimaryBulletinPdfBuffer(
   drawRankCell(xBoxT1, yRang, t1BoxW, statBoxH, rankT1);
 
   // 3. À DROITE : GRAND CADRE DE COTE GLOBALE TRIMESTRIELLE
-  const coteGlobale = calcApcCote(grandTotalT1, grandTotalSur);
+  const coteGlobale = hasAnyT1 ? calcApcCote(grandTotalT1, grandTotalSur) : "—";
   const grandBoxW = w_acq;
   const grandBoxH = (yMoy + statBoxH) - yRang;
   const grandBoxY = yRang;

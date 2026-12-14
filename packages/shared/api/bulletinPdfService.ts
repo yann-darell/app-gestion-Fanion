@@ -1,7 +1,7 @@
 import { PDFDocument, rgb, StandardFonts, degrees } from "pdf-lib";
 import { supabase } from "./supabaseClient";
 import { generateClassReport } from "../services/classReportService";
-import { getAppreciationCode } from "./gradeCalculations";
+import { getAppreciationCode, getSubjectAppreciation } from "./gradeCalculations";
 import { listCoefficients, listSubjectGroups } from "./subjects";
 import { listAssignments } from "./teacherAssignments";
 import { LOGO_FANION_BASE64 } from "../assets/logoBase64";
@@ -89,9 +89,38 @@ export async function createStudentBulletinPdfBuffer(
 
   const classId = student.class_id;
 
+  // Récupérer l'année scolaire dynamique (depuis la classe de l'élève ou l'année active)
+  let schoolYearLabel = "2026-2027";
+  try {
+    const classSchoolYearId = (student.classes as any)?.school_year_id;
+    if (classSchoolYearId) {
+      const { data: sy } = await supabase
+        .from("school_years")
+        .select("label")
+        .eq("id", classSchoolYearId)
+        .maybeSingle();
+      if (sy?.label) schoolYearLabel = sy.label;
+    } else {
+      const { data: sy } = await supabase
+        .from("school_years")
+        .select("label")
+        .eq("is_active", true)
+        .maybeSingle();
+      if (sy?.label) schoolYearLabel = sy.label;
+    }
+  } catch (syErr) {
+    console.warn("Impossible de charger l'année scolaire:", syErr);
+  }
+
   // Récupérer le libellé de la période (Terme, Séquence ou Annuel)
   let periodTitleLabel = periodType === "annual" ? "ANNUEL" : periodType === "term" ? "TRIMESTRE" : "SÉQUENCE";
-  let termSequencesInfo: { label: string; average: number | null }[] = [];
+  let termSequencesInfo: {
+    id: string;
+    label: string;
+    order_index: number;
+    average: number | null;
+    gradesBySubject: Record<string, { score: number | null; isNC: boolean }>;
+  }[] = [];
 
   if (periodType === "annual") {
     periodTitleLabel = "ANNUEL";
@@ -101,7 +130,7 @@ export async function createStudentBulletinPdfBuffer(
       periodTitleLabel = termData.label.toUpperCase();
     }
 
-    // Récupérer les séquences de ce trimestre pour afficher leurs moyennes dans le bloc de synthèse
+    // Récupérer les séquences de ce trimestre pour afficher leurs notes & moyennes
     try {
       const { data: seqs } = await supabase
         .from("sequences")
@@ -113,10 +142,14 @@ export async function createStudentBulletinPdfBuffer(
         for (const seq of seqs) {
           const sRep = await generateClassReport(classId, "sequence", seq.id);
           const sRow = sRep.rows.find((r) => r.student.id === studentId);
-          const shortLabel = seq.label ? seq.label.replace(/^Séquence\s*/i, "SEQ ") : `SEQ ${seq.order_index}`;
+          const seqNum = seq.order_index || termSequencesInfo.length + 1;
+          const shortLabel = `SEQ ${seqNum}`;
           termSequencesInfo.push({
-            label: shortLabel.toUpperCase(),
+            id: seq.id,
+            label: shortLabel,
+            order_index: seqNum,
             average: sRow && sRow.average !== null ? sRow.average : null,
+            gradesBySubject: sRow?.gradesBySubject || {},
           });
         }
       }
@@ -198,18 +231,44 @@ export async function createStudentBulletinPdfBuffer(
   try {
     let compQuery = supabase
       .from("sequence_competencies")
-      .select("subject_id, description")
+      .select("subject_id, sequence_id, description")
       .eq("class_id", classId);
 
     if (periodType === "sequence") {
       compQuery = compQuery.eq("sequence_id", periodId);
+    } else if (periodType === "term" && termSequencesInfo.length > 0) {
+      compQuery = compQuery.in(
+        "sequence_id",
+        termSequencesInfo.map((s) => s.id)
+      );
     }
 
     const { data: compData } = await compQuery;
     if (compData) {
-      compData.forEach((c: { subject_id: string; description: string }) => {
-        competenciesBySubject[c.subject_id] = c.description;
-      });
+      if (periodType === "term" && termSequencesInfo.length > 0) {
+        const orderBySeqId = new Map(termSequencesInfo.map((s) => [s.id, s.order_index]));
+        const grouped: Record<string, { order: number; desc: string }[]> = {};
+        compData.forEach((c: { subject_id: string; sequence_id: string; description: string }) => {
+          const trimmed = (c.description || "").trim();
+          if (!trimmed) return;
+          if (!grouped[c.subject_id]) grouped[c.subject_id] = [];
+          grouped[c.subject_id].push({
+            order: orderBySeqId.get(c.sequence_id) ?? 99,
+            desc: trimmed,
+          });
+        });
+        Object.entries(grouped).forEach(([subjectId, items]) => {
+          items.sort((a, b) => a.order - b.order);
+          const unique = Array.from(new Set(items.map((i) => i.desc)));
+          competenciesBySubject[subjectId] = unique.join(" / ");
+        });
+      } else {
+        compData.forEach((c: { subject_id: string; description: string }) => {
+          if (c.description?.trim()) {
+            competenciesBySubject[c.subject_id] = c.description.trim();
+          }
+        });
+      }
     }
   } catch (cErr) {
     console.warn("Avertissement: Impossible de charger les compétences évaluées:", cErr);
@@ -345,17 +404,20 @@ export async function createStudentBulletinPdfBuffer(
     color: rgb(1, 1, 1),
   });
 
+  const titleTextW = fontBold.widthOfTextAtSize(bulletinTitleText, 10);
   page.drawText(bulletinTitleText, {
-    x: width / 2 - (bulletinTitleText.length * 3.2),
+    x: width / 2 - titleTextW / 2,
     y: titleBoxY + 6,
     size: 10,
     font: fontBold,
     color: rgb(0, 0, 0),
   });
 
-  // Année Scolaire (sous le cadre titre en italique)
-  page.drawText("Année Scolaire : 2025/2026", {
-    x: width / 2 - 45,
+  // Année Scolaire (sous le cadre titre en italique, chargée dynamiquement)
+  const schoolYearText = `Année Scolaire : ${schoolYearLabel}`;
+  const schoolYearW = fontItalic.widthOfTextAtSize(schoolYearText, 8);
+  page.drawText(schoolYearText, {
+    x: width / 2 - schoolYearW / 2,
     y: titleBoxY - 12,
     size: 8,
     font: fontItalic,
@@ -420,11 +482,18 @@ export async function createStudentBulletinPdfBuffer(
   }
 
   const isAnnual = periodType === "annual";
-  // En mode annuel : 10 colonnes exactes conformes aux bulletins officiels (BULLETIN 6e/5e/3e Annuel)
-  // En mode séquence/trimestre : 9 colonnes (avec Compétences Évaluées)
+  const isTerm = periodType === "term";
+  const seq1Label = termSequencesInfo[0]?.label || "SEQ 1";
+  const seq2Label = termSequencesInfo[1]?.label || "SEQ 2";
+
+  // En mode annuel : 10 colonnes exactes conformes aux bulletins officiels
+  // En mode trimestre : 10 colonnes (avec les 2 séquences du trimestre + TRIM à côté)
+  // En mode séquence : 9 colonnes (avec Compétences Évaluées)
   const colWidths = isAnnual
     ? [135, 38, 35, 35, 35, 30, 45, 52, 40, 110] // Total: 555 pt
-    : [125, 110, 35, 30, 35, 45, 45, 40, 90]; // Total: 555 pt
+    : isTerm
+    ? [110, 100, 32, 32, 33, 26, 44, 46, 32, 100] // Total: 555 pt
+    : [120, 105, 35, 30, 35, 45, 45, 40, 100]; // Total: 555 pt
 
   const headers = isAnnual
     ? [
@@ -436,6 +505,19 @@ export async function createStudentBulletinPdfBuffer(
         "COEF",
         "MOY × COEF",
         "MOY DE CLASSE",
+        "RANG",
+        "APPRÉCIATION",
+      ]
+    : isTerm
+    ? [
+        "MATIÈRES",
+        "COMPÉTENCES ÉVALUÉES",
+        seq1Label,
+        seq2Label,
+        "TRIM",
+        "COEF",
+        "MOY × COEF",
+        "MOY CLASSE",
         "RANG",
         "APPRÉCIATION",
       ]
@@ -463,7 +545,11 @@ export async function createStudentBulletinPdfBuffer(
 
   let curX = marginX;
   headers.forEach((h, idx) => {
-    page.drawText(h, { x: curX + 2, y: tableY - 10, size: 6, font: fontBold });
+    const maxW = colWidths[idx] - 3;
+    let hSize = 6;
+    if (fontBold.widthOfTextAtSize(h, hSize) > maxW) hSize = 5.2;
+    if (fontBold.widthOfTextAtSize(h, hSize) > maxW) hSize = 4.6;
+    page.drawText(h, { x: curX + 2, y: tableY - 10, size: hSize, font: fontBold });
     curX += colWidths[idx];
     if (idx < headers.length - 1) {
       page.drawLine({ start: { x: curX, y: tableY }, end: { x: curX, y: tableY - 14 }, color: rgb(0, 0, 0), thickness: 0.5 });
@@ -550,7 +636,7 @@ export async function createStudentBulletinPdfBuffer(
 
       // Texte compétence avec word-wrap
       const compText = competenciesBySubject[c.subject_id] || "Maîtriser les savoirs essentiels";
-      const compLines = wrapText(compText, 28); // ~28 chars par ligne pour 110pt à size 5
+      const compLines = wrapText(compText, isTerm ? 24 : 26); // adapté à la largeur de colonne à size 5
       const rowHeight = compLines.length >= 2 ? 22 : 16;
 
       page.drawRectangle({
@@ -575,12 +661,20 @@ export async function createStudentBulletinPdfBuffer(
       }
 
       // Rendu Colonne Matière (2 Lignes : L1 Nom Gras, L2 Enseignant Italique)
-      page.drawText(subName.substring(0, 24), { x: marginX + 2, y: tableY - 7, size: 6.5, font: fontBold });
-      page.drawText(teacherName !== "-" ? teacherName.substring(0, 22) : "", { x: marginX + 2, y: tableY - 14, size: 5.5, font: fontItalic });
+      const maxSubChars = isTerm ? 21 : 24;
+      page.drawText(subName.substring(0, maxSubChars), { x: marginX + 2, y: tableY - 7, size: 6.5, font: fontBold });
+      page.drawText(teacherName !== "-" ? teacherName.substring(0, maxSubChars - 1) : "", { x: marginX + 2, y: tableY - 14, size: 5.5, font: fontItalic });
 
       // Rendu des autres colonnes
       let rX = marginX + colWidths[0];
       let cIdx = 1;
+
+      const drawAppreciation = (valScore: number | null, xPos: number, colW: number) => {
+        const appText = getSubjectAppreciation(valScore);
+        let appSize = 6;
+        if (fontBold.widthOfTextAtSize(appText, appSize) > colW - 4) appSize = 5.4;
+        page.drawText(appText, { x: xPos + 3, y: tableY - 10, size: appSize, font: fontBold });
+      };
 
       if (isAnnual) {
         // 1. ANNUEL
@@ -616,12 +710,54 @@ export async function createStudentBulletinPdfBuffer(
         page.drawText(subjectRankText, { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
         rX += colWidths[cIdx++];
 
-        // 9. APPRÉCIATION (Échelle officielle APC : A+ / A / ECA / NA)
-        const appText = score !== null
-          ? (score >= 18 ? "A+ (Expert)" : score >= 15 ? "A (Acquis)" : score >= 11 ? "ECA (En cours)" : "NA (Non Acquis)")
-          : "NC";
-        page.drawText(appText, { x: rX + 4, y: tableY - 10, size: 6, font: fontBold });
+        // 9. APPRÉCIATION
+        drawAppreciation(score, rX, colWidths[cIdx]);
+      } else if (isTerm) {
+        // Colonne Compétences Évaluées — texte sur 1 ou 2 lignes (word-wrap)
+        const compLineY1 = compLines.length >= 2 ? tableY - 8 : tableY - 10;
+        page.drawText(compLines[0] || "", { x: rX + 2, y: compLineY1, size: 5, font: fontRegular });
+        if (compLines.length >= 2) {
+          page.drawText(compLines[1], { x: rX + 2, y: tableY - 16, size: 5, font: fontRegular });
+        }
+        rX += colWidths[cIdx++];
+
+        // SEQ 1 du trimestre
+        const seq1Grade = termSequencesInfo[0]?.gradesBySubject[c.subject_id];
+        const seq1Val = seq1Grade && !seq1Grade.isNC ? seq1Grade.score : null;
+        page.drawText(formatFr(seq1Val), { x: rX + 3, y: tableY - 10, size: 6.2, font: fontRegular });
+        rX += colWidths[cIdx++];
+
+        // SEQ 2 du trimestre
+        const seq2Grade = termSequencesInfo[1]?.gradesBySubject[c.subject_id];
+        const seq2Val = seq2Grade && !seq2Grade.isNC ? seq2Grade.score : null;
+        page.drawText(formatFr(seq2Val), { x: rX + 3, y: tableY - 10, size: 6.2, font: fontRegular });
+        rX += colWidths[cIdx++];
+
+        // TRIM (note trimestrielle à côté des deux séquences)
+        page.drawText(displayScore, { x: rX + 3, y: tableY - 10, size: 6.5, font: fontBold });
+        rX += colWidths[cIdx++];
+
+        // COEF
+        page.drawText(coef.toString(), { x: rX + 6, y: tableY - 10, size: 6.5, font: fontRegular });
+        rX += colWidths[cIdx++];
+
+        // MOY × COEF
+        page.drawText(totalPoints, { x: rX + 4, y: tableY - 10, size: 6.5, font: fontBold });
+        rX += colWidths[cIdx++];
+
+        // MOY CLASSE
+        page.drawText(formatFr(subjectClassAverageMap[c.subject_id]), { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
+        rX += colWidths[cIdx++];
+
+        // RANG
+        const subjectRankText = gradeItem?.subjectRankDisplay || (score !== null ? "1er" : "NC");
+        page.drawText(subjectRankText, { x: rX + 3, y: tableY - 10, size: 6.2, font: fontRegular });
+        rX += colWidths[cIdx++];
+
+        // APPRÉCIATION
+        drawAppreciation(score, rX, colWidths[cIdx]);
       } else {
+        // Mode Séquence
         // Colonne Compétences Évaluées — texte sur 1 ou 2 lignes (word-wrap)
         const compLineY1 = compLines.length >= 2 ? tableY - 8 : tableY - 10;
         page.drawText(compLines[0] || "", { x: rX + 2, y: compLineY1, size: 5, font: fontRegular });
@@ -631,11 +767,11 @@ export async function createStudentBulletinPdfBuffer(
         rX += colWidths[cIdx++];
 
         // TRIM (Optionnel / vide en séquence)
-        page.drawText(periodType === "term" ? displayScore : "--", { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
+        page.drawText("--", { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
         rX += colWidths[cIdx++];
 
         // SEQ
-        page.drawText(periodType === "sequence" ? displayScore : "--", { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
+        page.drawText(displayScore, { x: rX + 4, y: tableY - 10, size: 6.5, font: fontRegular });
         rX += colWidths[cIdx++];
 
         // COEF
@@ -656,8 +792,7 @@ export async function createStudentBulletinPdfBuffer(
         rX += colWidths[cIdx++];
 
         // APPRÉCIATION
-        const appText = score !== null ? (score >= 16 ? "Très Bien" : score >= 14 ? "Bien" : score >= 12 ? "Assez Bien" : score >= 10 ? "Passable" : "Médiocre") : "NC";
-        page.drawText(appText, { x: rX + 4, y: tableY - 10, size: 6.5, font: fontBold });
+        drawAppreciation(score, rX, colWidths[cIdx]);
       }
 
       tableY -= rowHeight;
