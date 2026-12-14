@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { deduplicatePrimarySubEvaluations } from "../gradeCalculations";
+import { deduplicatePrimarySubEvaluations, calculatePrimaryDomainScore } from "../gradeCalculations";
 
 describe("Déduplication des sous-évaluations APC Primaire", () => {
   it("supprime le deuxième 'Pratique' sur la dernière compétence tout en conservant le premier", () => {
@@ -31,5 +31,47 @@ describe("Déduplication des sous-évaluations APC Primaire", () => {
       result.map((r) => r.id),
       ["a", "b"]
     );
+  });
+});
+
+describe("Calcul trimestriel APC Primaire (moyenne des 3 mois)", () => {
+  it("divise la somme des 3 mois par 3 pour chaque critère", () => {
+    const subIds = ["orale", "ecrite", "savoir"];
+    const grades = [
+      // Mois 1 : 17 + 14 + 5 = 36
+      { sub_evaluation_id: "orale", primary_evaluation_id: "m1", score: 17 },
+      { sub_evaluation_id: "ecrite", primary_evaluation_id: "m1", score: 14 },
+      { sub_evaluation_id: "savoir", primary_evaluation_id: "m1", score: 5 },
+      // Mois 2 : 17 + 13 + 4 = 34
+      { sub_evaluation_id: "orale", primary_evaluation_id: "m2", score: 17 },
+      { sub_evaluation_id: "ecrite", primary_evaluation_id: "m2", score: 13 },
+      { sub_evaluation_id: "savoir", primary_evaluation_id: "m2", score: 4 },
+      // Mois 3 : 15 + 14 + 5 = 34
+      { sub_evaluation_id: "orale", primary_evaluation_id: "m3", score: 15 },
+      { sub_evaluation_id: "ecrite", primary_evaluation_id: "m3", score: 14 },
+      { sub_evaluation_id: "savoir", primary_evaluation_id: "m3", score: 5 },
+    ];
+
+    const score = calculatePrimaryDomainScore(subIds, grades);
+    // (17+17+15)/3 + (14+13+14)/3 + (5+4+5)/3 = 16.3333 + 13.6666 + 4.6666 = 34.6666...
+    assert.ok(score !== null);
+    assert.ok(Math.abs(score - (36 + 34 + 34) / 3) < 0.0001);
+  });
+
+  it("divise uniquement par le nombre de mois évalués (ex: 2 mois sur 3)", () => {
+    const subIds = ["orale", "ecrite"];
+    const grades = [
+      { sub_evaluation_id: "orale", primary_evaluation_id: "m1", score: 16 },
+      { sub_evaluation_id: "ecrite", primary_evaluation_id: "m1", score: 12 },
+      { sub_evaluation_id: "orale", primary_evaluation_id: "m2", score: 18 },
+      { sub_evaluation_id: "ecrite", primary_evaluation_id: "m2", score: 14 },
+    ];
+
+    const score = calculatePrimaryDomainScore(subIds, grades);
+    assert.equal(score, 17 + 13);
+  });
+
+  it("retourne null si aucune note n'est saisie", () => {
+    assert.equal(calculatePrimaryDomainScore(["orale"], []), null);
   });
 });

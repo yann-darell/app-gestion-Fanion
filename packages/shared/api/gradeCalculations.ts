@@ -71,6 +71,48 @@ export function deduplicatePrimarySubEvaluations<
   });
 }
 
+export interface PrimarySubGradeItem {
+  sub_evaluation_id: string;
+  primary_evaluation_id: string;
+  score: number;
+}
+
+/**
+ * Calcule le score d'un élève sur un domaine APC primaire pour un mois ou un trimestre.
+ * En mode trimestre (plusieurs évaluations mensuelles), calcule pour chaque critère la moyenne
+ * sur les mois évalués (somme / nb_mois_évalués) puis additionne ces moyennes par critère.
+ */
+export function calculatePrimaryDomainScore(
+  domainSubIds: string[],
+  studentGrades: PrimarySubGradeItem[]
+): number | null {
+  if (!domainSubIds || domainSubIds.length === 0 || !studentGrades || studentGrades.length === 0) {
+    return null;
+  }
+
+  let domainTotal = 0;
+  let hasAny = false;
+
+  for (const subId of domainSubIds) {
+    const subGrades = studentGrades.filter((g) => g.sub_evaluation_id === subId);
+    if (subGrades.length === 0) continue;
+
+    const byEval = new Map<string, number>();
+    for (const g of subGrades) {
+      byEval.set(g.primary_evaluation_id, g.score);
+    }
+
+    const values = Array.from(byEval.values());
+    if (values.length > 0) {
+      const avg = values.reduce((acc, v) => acc + v, 0) / values.length;
+      domainTotal += avg;
+      hasAny = true;
+    }
+  }
+
+  return hasAny ? domainTotal : null;
+}
+
 /**
  * Calcule le code d'appréciation global à partir de la moyenne trimestrielle générale (0 à 20).
  * Formule officielle Le Fanion :

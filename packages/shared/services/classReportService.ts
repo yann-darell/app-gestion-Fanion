@@ -8,7 +8,7 @@ import {
 } from "../api/subjects";
 
 import { supabase } from "../api/supabaseClient";
-import { formatOrdinalRank } from "../api/gradeCalculations";
+import { formatOrdinalRank, calculatePrimaryDomainScore } from "../api/gradeCalculations";
 
 export interface StudentSubjectGrade {
   subject_id: string;
@@ -363,15 +363,22 @@ async function generatePrimaryClassReportInternal(
   const [{ data: domains }, { data: subEvals }, { data: scales }] = await Promise.all([
     supabase.from("primary_domains").select("*").order("order_index", { ascending: true }),
     supabase.from("primary_sub_evaluations").select("*").order("order_index", { ascending: true }),
-    supabase.from("primary_scales").select("*").eq("level", classLevel),
+    supabase.from("primary_scales").select("*").or(`class_id.eq.${classId},level.eq.${classLevel}`),
   ]);
 
   const domainList = domains || [];
   const subEvalList = deduplicatePrimarySubEvaluations(subEvals || []);
-  const scaleList = scales || [];
+  const scaleList = (scales || []).filter((sc: any) => !sc.class_id || sc.class_id === classId);
+
+  // Priorité aux barèmes spécifiques à la classe sur les barèmes génériques du niveau
+  const sortedScales = [...scaleList].sort((a: any, b: any) => {
+    const aCls = a.class_id === classId ? 1 : 0;
+    const bCls = b.class_id === classId ? 1 : 0;
+    return aCls - bCls;
+  });
 
   const scaleMap = new Map<string, number>();
-  scaleList.forEach((sc) => scaleMap.set(sc.sub_evaluation_id, Number(sc.max_score)));
+  sortedScales.forEach((sc: any) => scaleMap.set(sc.sub_evaluation_id, Number(sc.max_score)));
 
   // Associer chaque sous-évaluation à son domaine
   const subToDomain = new Map<string, string>();
@@ -418,17 +425,23 @@ async function generatePrimaryClassReportInternal(
     }
   }
 
-  // 3. Notes primaires
-  let grades: Array<{ student_id: string; sub_evaluation_id: string; score: number }> = [];
+  // 3. Notes primaires (avec primary_evaluation_id pour calculer la moyenne par mois en mode trimestre)
+  let grades: Array<{
+    student_id: string;
+    sub_evaluation_id: string;
+    primary_evaluation_id: string;
+    score: number;
+  }> = [];
   if (evalIds.length > 0 && students.length > 0) {
     const { data: rawGrades } = await supabase
       .from("primary_grades")
-      .select("student_id, sub_evaluation_id, score")
+      .select("student_id, sub_evaluation_id, primary_evaluation_id, score")
       .in("primary_evaluation_id", evalIds)
       .in("student_id", students.map((s) => s.id));
     grades = (rawGrades || []).map((g) => ({
       student_id: g.student_id,
       sub_evaluation_id: g.sub_evaluation_id,
+      primary_evaluation_id: g.primary_evaluation_id,
       score: Number(g.score),
     }));
   }
@@ -439,6 +452,7 @@ async function generatePrimaryClassReportInternal(
   // 4. Calcul de la matrice des notes par élève et domaine
   const rows: StudentReportRow[] = students.map((student) => {
     const gradesBySubject: Record<string, StudentSubjectGrade> = {};
+    const studentGrades = grades.filter((g) => g.student_id === student.id);
     let studentTotalPoints = 0;
     let hasAnyGrade = false;
 
@@ -446,23 +460,16 @@ async function generatePrimaryClassReportInternal(
       const domMax = domainMaxMap.get(dom.id) || 20;
 
       // Sous-évaluations de ce domaine
-      const domSubIds = new Set(
-        subEvalList.filter((s) => s.domain_id === dom.id).map((s) => s.id)
-      );
+      const domSubIds = subEvalList.filter((s) => s.domain_id === dom.id).map((s) => s.id);
+      const domScore = calculatePrimaryDomainScore(domSubIds, studentGrades);
 
-      // Notes de l'élève pour les sous-éval de ce domaine
-      const stDomGrades = grades.filter(
-        (g) => g.student_id === student.id && domSubIds.has(g.sub_evaluation_id)
-      );
-
-      if (stDomGrades.length > 0) {
+      if (domScore !== null) {
         hasAnyGrade = true;
-        const domScore = stDomGrades.reduce((sum, g) => sum + g.score, 0);
         studentTotalPoints += domScore;
         gradesBySubject[dom.id] = {
           subject_id: dom.id,
           score: domScore,
-          displayValue: `${domScore.toFixed(1)} / ${domMax}`,
+          displayValue: `${domScore.toFixed(2)} / ${domMax}`,
           isNC: false,
         };
       } else {

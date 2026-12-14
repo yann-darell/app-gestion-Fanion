@@ -810,9 +810,10 @@ export async function createPrimaryBulletinPdfBuffer(
 
   if (allEvalIds.length > 0) {
     try {
+      const validSubEvalIds = new Set(cleanedDbSubEvals.map((s: any) => s.id));
       const { data: allClassGrades } = await supabase
         .from("primary_grades")
-        .select("student_id, primary_evaluation_id, score")
+        .select("student_id, sub_evaluation_id, primary_evaluation_id, score")
         .in("primary_evaluation_id", allEvalIds);
 
       const m1EvalIds = evaluationsByMonth[m1Month?.id || ""] || [];
@@ -821,6 +822,7 @@ export async function createPrimaryBulletinPdfBuffer(
 
       const studentTotals: Record<string, { m1: number; m2: number; m3: number; countM1: number; countM2: number; countM3: number }> = {};
       (allClassGrades || []).forEach((g: any) => {
+        if (validSubEvalIds.size > 0 && !validSubEvalIds.has(g.sub_evaluation_id)) return;
         const sId = g.student_id;
         if (!studentTotals[sId]) studentTotals[sId] = { m1: 0, m2: 0, m3: 0, countM1: 0, countM2: 0, countM3: 0 };
         const score = Number(g.score) || 0;
