@@ -138,13 +138,14 @@ export const OFFICIAL_PRIMARY_COMPETENCES: CompetenceConfig[] = [
     ],
   },
   {
-    code: "COMPÉTENCES 6A2",
+    code: "COMPÉTENCES 3A",
     name: "VALEURS SOCIALES",
     order: 11,
     criteria: [
-      { label: "1 : Orale", order: 1, defaultMax: 6 },
-      { label: "2 : Écrite", order: 2, defaultMax: 12 },
-      { label: "3 : Savoir-être", order: 3, defaultMax: 2 },
+      { label: "1 : Orale", order: 1, defaultMax: 5 },
+      { label: "2 : Écrite", order: 2, defaultMax: 5 },
+      { label: "3 : Pratique", order: 3, defaultMax: 8 },
+      { label: "4 : Savoir-être", order: 4, defaultMax: 2 },
     ],
   },
 ];
@@ -338,7 +339,10 @@ export async function createPrimaryBulletinPdfBuffer(
   const resolveSubEvalId = (comp: CompetenceConfig, crit: CriterionConfig): string => {
     if (crit.subCode) return crit.subCode;
     const rawCode = comp.code.replace(/^COMPÉTENCES?\s+/i, "").trim().toUpperCase();
-    const domId = domainIdByCode[rawCode] || domainIdByOrder[comp.order];
+    const domId =
+      domainIdByCode[rawCode] ||
+      (rawCode === "3A" ? domainIdByCode["6A2"] : undefined) ||
+      domainIdByOrder[comp.order];
     if (!domId) return "";
     const normCrit = (crit.label || "").replace(/^\d+\s*:\s*/, "").trim().toLowerCase();
     return (

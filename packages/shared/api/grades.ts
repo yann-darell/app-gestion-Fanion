@@ -402,9 +402,14 @@ export async function listPrimaryApcStructure(level?: string) {
   if (subsRes.error) throw subsRes.error;
 
   const cleanedSubs = deduplicatePrimarySubEvaluations(subsRes.data || []);
+  const normalizedDomains = (domainsRes.data || []).map((d: any) =>
+    String(d.code || "").trim().toUpperCase() === "6A2"
+      ? { ...d, code: "3A" }
+      : d
+  );
 
   return {
-    domains: domainsRes.data || [],
+    domains: normalizedDomains,
     subEvaluations: cleanedSubs,
     scales: scalesRes.data || [],
   };

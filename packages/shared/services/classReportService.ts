@@ -388,7 +388,7 @@ async function generatePrimaryClassReportInternal(
   const activeSubjects: Array<SubjectRecord & { coefficient: number }> = domainList.map((d) => ({
     id: d.id,
     name: d.name,
-    code: d.code,
+    code: String(d.code || "").trim().toUpperCase() === "6A2" ? "3A" : d.code,
     division_id: clsData?.division_id || "primaire",
     coefficient: domainMaxMap.get(d.id) || 20,
     created_at: new Date().toISOString(),
